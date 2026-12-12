@@ -39,6 +39,7 @@ import {
   type SetPluginConfigResult,
 } from '../plugin/context.ts';
 import { PluginHotReloader } from '../plugin/hot-reload.ts';
+import { PluginScheduler } from '../plugin/scheduler.ts';
 import {
   discoverPluginDirs,
   dispatchEvent,
@@ -79,6 +80,8 @@ export class HybridCore {
 
   /** 插件热重载器。只有开着才创建，关掉就是 undefined。 */
   private hotReload?: PluginHotReloader;
+  /** 框架级定时任务：插件声明 cron，这里到点叫它。 */
+  private scheduler?: PluginScheduler;
 
   /**
    * config.json 里 `plugin.config` 那份对象。
@@ -279,6 +282,29 @@ export class HybridCore {
 
     this.pluginUserConfig = userConfig;
     this.startHotReload(dir, makeCtx, userConfig);
+    this.startScheduler();
+  }
+
+  /**
+   * 启动定时任务调度。
+   *
+   * 只在 loadPlugins 之后起一次：插件列表是同一个数组引用，
+   * 热重载增删的插件下一分钟就会被扫到，不用再通知这里。
+   */
+  private startScheduler(): void {
+    if (this.scheduler) return;
+    this.scheduler = new PluginScheduler({
+      getHosts: () => this.plugins,
+      log: log.core,
+    });
+    this.scheduler.start();
+
+    const declared = this.scheduler.describe();
+    if (declared.length) {
+      log.core.info(
+        `定时任务 ${declared.length} 条：${declared.map((d) => `${d.plugin}/${d.name}(${d.cron})`).join('、')}`
+      );
+    }
   }
 
   /**
@@ -660,6 +686,7 @@ export class HybridCore {
   }
 
   async stop(): Promise<void> {
+    this.scheduler?.stop();
     // 先停热重载，再卸插件。顺序不能反：卸载过程中若有文件变动事件，
     // 热重载会把刚卸掉的插件重新装回来，进程就退不干净了。
     this.hotReload?.stop();

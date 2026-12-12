@@ -793,6 +793,8 @@ export interface PluginContext {
 }
 
 /** 插件可声明的生命周期钩子，名字与 kakake 一致，便于移植。 */
+import type { PluginSchedule } from './scheduler.ts';
+
 export interface PluginHooks {
   plugin_init?: (ctx: PluginContext) => void | Promise<void>;
   plugin_cleanup?: (ctx: PluginContext) => void | Promise<void>;
@@ -857,7 +859,15 @@ export interface PluginHooks {
    * 框架直接读它，不用回调插件。写法对齐 kakake 的 `plugin_config_schema`，
    * 将来从 kakake 移植插件时，这份声明可以原样搬过来。
    */
-  plugin_config_schema?: PluginConfigSchema;
+  plugin_config_schema?: PluginConfigSchema;
+  /**
+   * 声明本插件的定时任务（cron 到点由框架调用）。
+   *
+   * 每 15 秒会被调用一次，**必须是纯计算**：不要在里面发网络请求、
+   * 不要读写文件，否则每次对表都付一次 I/O 代价。
+   * 表达式是 5 段 cron（分 时 日 月 周）；写错会在日志里报一次并跳过。
+   */
+  plugin_schedules?(ctx: PluginContext): PluginSchedule[];
 }
 
 /** 创建插件上下文。 */
