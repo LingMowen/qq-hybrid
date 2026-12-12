@@ -76,6 +76,47 @@ export interface SendAck {
  * 指令（连同它的权限判断、回执、副作用），设置中心不需要重写任何业务逻辑，
  * 也就不会出现「按钮改了但指令没跟上」的两套行为。
  */
+/**
+ * 插件配置项声明（对齐 kakake 的 plugin_config_schema）。
+ *
+ * 为什么需要它：plugin.json 的 defaults 只能表达「键 + 值」，说不出
+ * 「这个布尔是干什么的、这个数字什么范围、这个枚举有哪几档」。
+ * 把含义写进代码，设置面板才能把一个 key 渲染成中文标签 + 说明 + 可选值，
+ * 而不是甩一脸英文键名。
+ *
+ * 与 plugin_settings 的分工：
+ * - `plugin_config_schema` 描述**存下来的配置**（写进 data/plugin-settings/<id>.json）
+ * - `plugin_settings` 提供**一次性的动作**（点一下等于在群里发那条指令）
+ * 前者是状态，后者是动作，两种都会出现在设置面板里。
+ */
+export interface PluginConfigItem {
+  /** 配置键，与 plugin.json 的 defaults、config.json 的键同名。 */
+  key: string;
+  /**
+   * 控件类型：string 单行文本 / number 数字 / boolean 开关 /
+   * select 单选 / multi-select 多选 / text 只读说明 / html 富文本说明。
+   *
+   * 群里没有富文本，`html` 和 `text` 都按纯文本显示，只是为了照搬 kakake 的声明。
+   */
+  type: 'string' | 'number' | 'boolean' | 'select' | 'multi-select' | 'text' | 'html';
+  /** 中文标签，**不超过 10 字**。 */
+  label: string;
+  /** 一句话说明：这一项干什么、取值范围、有什么副作用。 */
+  description?: string;
+  /** 默认值。plugin.json 的 defaults 更优先，这里只作兜底。 */
+  default?: unknown;
+  /** select / multi-select 的可选值。 */
+  options?: { label: string; value: string | number }[];
+  /** 输入框占位提示。 */
+  placeholder?: string;
+  /** 改完是否立刻生效（框架会写盘并重载插件）。 */
+  reactive?: boolean;
+  /** 设置面板不展示，但仍参与默认值合并。 */
+  hidden?: boolean;
+}
+
+export type PluginConfigSchema = PluginConfigItem[];
+
 export interface PluginSettingItem {
   /** 按钮文字。**不超过 5 字**：群里窄按钮，再长就被截。 */
   label: string;
@@ -118,6 +159,13 @@ export interface PluginSummary {
   config: Record<string, unknown>;
   /** plugin.json 里声明的默认值，用来分辨「插件认得的项」和「用户自己加的项」。 */
   defaults: Record<string, unknown>;
+  /**
+   * 插件自己声明的配置项说明（plugin_config_schema）。
+   *
+   * 有了它，设置中心才能把 `prerelease` 渲染成「测试版：开」再附一句说明；
+   * 没有就退回原始键名，功能不丢，只是不好读。
+   */
+  schema?: PluginConfigSchema;
 }
 
 export interface SetPluginConfigResult {
@@ -597,6 +645,16 @@ export interface PluginContext {
   clearLastError(): void;
 
   /** 协议端能不能发图片。`ok:false` 是「没问出来」，不等于「不能发」。 */
+  /**
+   * 这个群能不能发按钮。
+   *
+   * 按钮是官方机器人独有的能力：没有 openid 映射（还没配对）或者 L3 档
+   * （官方侧收不到任何事件，点了也不会有回调）都算不能。
+   * 插件据此决定是画按钮，还是发一份「照着发这句」的文字清单 ——
+   * 后者让真实账号那条腿（OneBot）也能用同一套功能。
+   */
+  canSendKeyboard(groupId: string): boolean;
+
   canSendImage(): Promise<CanSendResult>;
   /** 协议端能不能发语音。语义同上。 */
   canSendRecord(): Promise<CanSendResult>;
@@ -791,6 +849,15 @@ export interface PluginHooks {
     ctx: PluginContext,
     groupId?: string
   ) => PluginSettings | undefined | Promise<PluginSettings | undefined>;
+
+  /**
+   * 自报「我有哪些配置项、各自什么含义」。
+   *
+   * 这是一个**静态数组**（模块直接导出即可，不必是函数）：设置面板打开时
+   * 框架直接读它，不用回调插件。写法对齐 kakake 的 `plugin_config_schema`，
+   * 将来从 kakake 移植插件时，这份声明可以原样搬过来。
+   */
+  plugin_config_schema?: PluginConfigSchema;
 }
 
 /** 创建插件上下文。 */
@@ -1180,6 +1247,13 @@ export function createContext(opts: {
     getVersionInfo: () => opts.account.getVersionInfo(),
     getLastError: () => opts.account.getLastError(),
     clearLastError: () => opts.account.clearLastError(),
+    // 判断只看映射与档位，不发任何请求：插件在渲染前就要用它决定画什么
+    canSendKeyboard: (groupId: string) => {
+      const link = opts.mapping.byGroupId(String(groupId));
+      if (!link) return false;
+      return link.capability !== 'L3';
+    },
+
     canSendImage: () => opts.account.canSendImage(),
     canSendRecord: () => opts.account.canSendRecord(),
 

@@ -108,9 +108,14 @@ export async function loadPlugin(
   // 漏在这里就会被当成空插件丢掉。
   // `plugin_settings` 也算：一个只负责「把自己的设置项报给设置中心」的插件没有别的事件钩子，
   // 漏在这里会被当成空插件丢掉，面板上就永远看不到它。
-  const usable = ['plugin_init', 'plugin_onmessage', 'plugin_onevent', 'plugin_onrequest', 'plugin_onnotice', 'plugin_oninteraction', 'plugin_settings'].some(
-    (k) => typeof (hooks as Record<string, unknown>)[k] === 'function'
-  );
+  // plugin_config_schema 是**数组**不是函数：只声明配置、不处理任何事件的插件
+  // 也算可用（设置中心要靠它渲染表单），漏在这里会被当空插件丢掉。
+  const hasSchema = Array.isArray((hooks as Record<string, unknown>).plugin_config_schema);
+  const usable =
+    hasSchema ||
+    ['plugin_init', 'plugin_onmessage', 'plugin_onevent', 'plugin_onrequest', 'plugin_onnotice', 'plugin_oninteraction', 'plugin_settings'].some(
+      (k) => typeof (hooks as Record<string, unknown>)[k] === 'function'
+    );
   if (!usable) {
     log.warn(`${id}: 没有导出任何钩子，跳过`);
     return undefined;
@@ -128,6 +133,59 @@ export async function loadPlugin(
   return { id, manifest, hooks, ctx, enabled: true };
 }
 
+/** 超时哨兵。用 Symbol 而不是 null，免得和插件真的返回 null 撞车。 */
+const HOOK_TIMEOUT = Symbol('hook-timeout');
+
+/**
+ * 插件钩子最长等待时间。
+ *
+ * 为什么必须有这条：钩子内部会调协议端接口（发消息、查成员、拉群列表）。
+ * OneBot 掉线时这些调用**不是快速失败，而是一直挂着**——没有超时的话，
+ * 一个插件卡住就堵死整条分发链，后面的插件连消息都收不到，
+ * 现场表现是「所有插件同时失效」，极难归因（踩过）。
+ *
+ * 超时之后只**停止等待并告警**，不取消插件内部那件事（JS 没有取消语义），
+ * 让它自己结束。kakake 的 awaitPluginHandler 是同一个处理方式。
+ *
+ * 用环境变量 `PLUGIN_HOOK_TIMEOUT_MS` 改，测试里设小值可验证这条路径。
+ */
+const HOOK_TIMEOUT_MS = (() => {
+  const v = Number.parseInt(String(process.env.PLUGIN_HOOK_TIMEOUT_MS ?? ''), 10);
+  return Number.isFinite(v) && v > 0 ? v : 20_000;
+})();
+
+/**
+ * 在超时保护下跑一个插件钩子。
+ *
+ * run 用函数传入而不是直接给 Promise：直接给 Promise 的话，构造它时就已经
+ * 开始执行，超时保护等于从「已经跑了很久」才开始计时。
+ */
+async function awaitHook<T>(
+  id: string,
+  what: string,
+  run: () => Promise<T> | T
+): Promise<{ value?: T; timedOut: boolean }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const started = Date.now();
+  const guard = new Promise<typeof HOOK_TIMEOUT>((resolve) => {
+    timer = setTimeout(() => resolve(HOOK_TIMEOUT), HOOK_TIMEOUT_MS);
+    // unref：别为了一个定时器把进程钉在事件循环里（测试跑完要能自己退出）
+    timer.unref?.();
+  });
+  try {
+    const r = await Promise.race([Promise.resolve().then(run), guard]);
+    if (r === HOOK_TIMEOUT) {
+      log.warn(`${id}: ${what} 超过 ${Date.now() - started}ms 未返回，放弃等待继续分发`, {
+        hint: `可以用 PLUGIN_HOOK_TIMEOUT_MS 调整上限（当前 ${HOOK_TIMEOUT_MS}ms）`,
+      });
+      return { timedOut: true };
+    }
+    return { value: r as T, timedOut: false };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** 事件类型 → 专用钩子名。表里没有的类型直接走 plugin_onevent。 */
 const DEDICATED_HOOKS: Record<string, { hook: string; label: string }> = {
   request: { hook: 'plugin_onrequest', label: '这条申请' },
@@ -138,9 +196,12 @@ const DEDICATED_HOOKS: Record<string, { hook: string; label: string }> = {
 export async function dispatchMessage(plugins: LoadedPlugin[], msg: unknown): Promise<boolean> {
   for (const p of plugins) {
     if (!p.enabled || !p.hooks.plugin_onmessage) continue;
+    const onmsg = p.hooks.plugin_onmessage;
     try {
-      const handled = await p.hooks.plugin_onmessage(p.ctx, msg as never);
-      if (handled === true) {
+      const r = await awaitHook(p.id, 'plugin_onmessage', () => onmsg(p.ctx, msg as never));
+      // 超时当作「没处理」：后面还有插件要收这条消息，不能因为前一个卡住就吞掉
+      if (r.timedOut) continue;
+      if (r.value === true) {
         log.debug(`${p.id} 处理了这条消息`);
         return true;
       }
@@ -173,11 +234,12 @@ export async function dispatchEvent(
       if (dedicated) {
         const fn = (p.hooks as Record<string, unknown>)[dedicated.hook];
         if (typeof fn === 'function') {
-          const handled = await (fn as (c: never, d: never) => Promise<boolean> | boolean)(
-            p.ctx as never,
-            event.data as never
+          const call = fn as (c: never, d: never) => Promise<boolean> | boolean;
+          const r = await awaitHook(p.id, dedicated.hook, () =>
+            call(p.ctx as never, event.data as never)
           );
-          if (handled === true) {
+          if (r.timedOut) continue;
+          if (r.value === true) {
             log.debug(`${p.id} 处理了${dedicated.label}`);
             return;
           }
@@ -186,8 +248,9 @@ export async function dispatchEvent(
         // 没有专用钩子 → 落到下面的 catch-all
       }
 
-      if (!p.hooks.plugin_onevent) continue;
-      await p.hooks.plugin_onevent(p.ctx, event);
+      const onevent = p.hooks.plugin_onevent;
+      if (!onevent) continue;
+      await awaitHook(p.id, 'plugin_onevent', () => onevent(p.ctx, event));
     } catch (e) {
       log.error(`${p.id}: 处理事件抛错`, { error: (e as Error).message });
     }
@@ -196,8 +259,11 @@ export async function dispatchEvent(
 /** 卸载全部插件。 */
 export async function unloadAll(plugins: LoadedPlugin[]): Promise<void> {
   for (const p of plugins) {
+    const cleanup = p.hooks.plugin_cleanup;
+    if (!cleanup) continue;
     try {
-      await p.hooks.plugin_cleanup?.(p.ctx);
+      // 卸载也不能无限等：一个卡住的插件不该拦住进程退出
+      await awaitHook(p.id, 'plugin_cleanup', () => cleanup(p.ctx));
     } catch (e) {
       log.error(`${p.id}: plugin_cleanup 抛错`, { error: (e as Error).message });
     }

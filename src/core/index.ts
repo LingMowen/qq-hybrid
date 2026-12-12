@@ -224,6 +224,8 @@ export class HybridCore {
           enabled: p.enabled,
           config: { ...(p.ctx.config ?? {}) },
           defaults: { ...(p.manifest.defaults ?? {}) },
+          // 插件自己声明的配置项说明；没声明就是 undefined，设置中心退回原始键名
+          schema: p.hooks.plugin_config_schema,
         })),
       get: (id) => {
         const p = this.plugins.find((x) => x.id === id);
