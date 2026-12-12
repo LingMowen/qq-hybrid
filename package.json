@@ -1,0 +1,23 @@
+{
+  "name": "qq-hybrid",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "description": "收端 OneBot / 发端 QQ 官方机器人的桥接框架",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start": "node --experimental-strip-types --no-warnings src/main.ts",
+    "status": "node --experimental-strip-types --no-warnings src/main.ts status",
+    "test": "node scripts/run-tests.mjs",
+    "logs:rotate": "node scripts/rotate-logs.mjs",
+    "service:install": "powershell -ExecutionPolicy Bypass -File scripts/install-service.ps1",
+    "service:uninstall": "powershell -ExecutionPolicy Bypass -File scripts/uninstall-service.ps1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.6.3"
+  }
+}

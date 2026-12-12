@@ -1,0 +1,13 @@
+node_modules/
+.env
+data/
+logs/
+*.log
+
+# 运行时临时产物（渲染图、CDP 缓存、旧截图）
+tmp/
+temp/
+_archive/
+.cache/
+nohup.out
+rel.json
