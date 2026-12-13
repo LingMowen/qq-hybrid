@@ -21,3 +21,5 @@ plugins/
 # 不进公开仓库。配置怎么填看 config.example.md（键、默认值、环境变量都在里面）。
 config.json
 memory/
+docs/memory/
+docs/project/decisions.md
