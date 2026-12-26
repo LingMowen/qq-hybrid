@@ -1,11 +1,15 @@
 /**
- * 验证配对成功只落盘一次。
+ * 验证写盘次数：热路径不许每条消息写盘，且一次动作只写一次。
  *
- * 背景：配对成功时会同时写群映射（`upsert`）和用户映射（`upsertUser`），
- * 两者各自调 `flush()`，就是两次 writeFileSync + 两次 renameSync。
- * 消息是热路径，每条消息写两次盘既没用、又在两次写之间留下半成品状态。
+ * 背景：`flush()` 是 writeFileSync + renameSync。曾经配对成功时会依次写群映射和
+ * 用户映射，各调一次 `flush()`，就是两次写盘，两次之间还留半成品状态。
  *
- * 做法：把 fs.writeFileSync / fs.renameSync 打桩计数，跑一次配对，断言次数。
+ * H01 之后 feed 不再写群映射，所以这里盯三件事：
+ * 1. 双路同文到达（热路径）→ 一次盘都不写；
+ * 2. `confirmMapping()` 落定一个群 → 只写一次；
+ * 3. 已确认群里学到用户映射 → 一次 feed 只写一次（群映射和用户映射合批）。
+ *
+ * 做法：把 fs.writeFileSync / fs.renameSync 打桩计数。
  */
 
 import fs from 'node:fs';
@@ -42,7 +46,7 @@ const realRename = fs.renameSync;
 };
 
 let seq = 0;
-function fresh(): MappingStore {
+function fresh(): string {
   seq++;
   const f = path.join(os.tmpdir(), `test-flush-${process.pid}-${seq}.json`);
   try {
@@ -50,7 +54,7 @@ function fresh(): MappingStore {
   } catch {
     /* 不存在 */
   }
-  return new MappingStore({ file: f, windowMs: 5000, queueSize: 200 });
+  return f;
 }
 
 function mk(over: Partial<UnifiedMessage>): UnifiedMessage {
@@ -67,85 +71,96 @@ function mk(over: Partial<UnifiedMessage>): UnifiedMessage {
 
 const T0 = 1_700_000_000_000;
 
-console.log('=== 一、配对成功：只写一次盘 ===');
+console.log('=== 一、双路同文到达（热路径）：一次盘都不写 ===');
 {
-  const s = fresh();
-  // 第一条只入队，不写盘
+  const file = fresh();
+  const s = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+
   writes = 0;
   renames = 0;
   s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_A', userOpenid: 'U_A', text: '你好', receivedAt: T0 }));
-  check('只入队时不写盘', writes === 0, `writes=${writes}`);
+  s.feed(mk({ origin: 'onebot', groupId: '1001', userId: 'u1', text: '你好', receivedAt: T0 + 200 }));
 
-  // 第二条触发配对：群映射 + 用户映射一起写，应合并成一次
+  check('不写盘（同文不再产生映射）', writes === 0, `writes=${writes}`);
+  check('不 rename', renames === 0, `renames=${renames}`);
+  check('内存里也没有映射', s.all().length === 0, s.all().length);
+}
+
+console.log('=== 二、confirmMapping 落定：只写一次盘 ===');
+{
+  const file = fresh();
+  const s = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+
   writes = 0;
   renames = 0;
-  const link = s.feed(mk({ origin: 'onebot', groupId: '1001', userId: 'u1', text: '你好', receivedAt: T0 + 200 }));
-
-  check('配对成功', link !== undefined, link);
+  const r = s.confirmMapping({ group_id: '1002', group_openid: 'OPEN_B' });
+  check('确认成功', r.ok, r.reason);
   check('writeFileSync 只调 1 次', writes === 1, `writes=${writes}`);
   check('renameSync 只调 1 次', renames === 1, `renames=${renames}`);
 }
 
-console.log('=== 二、批量结束后数据完整落盘（群映射 + 用户映射都在）===');
+console.log('=== 三、已确认群里双路同文：一次盘都不写，也不写用户映射 ===');
 {
-  const s = fresh();
-  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_B', userOpenid: 'U_B', text: '内容X', receivedAt: T0 }));
-  s.feed(mk({ origin: 'onebot', groupId: '1002', userId: 'u2', text: '内容X', receivedAt: T0 + 100 }));
-
-  // 从内存看
-  check('内存里有群映射', s.byGroupId('1002') !== undefined);
-  check('内存里有用户映射', s.userByQq('u2') !== undefined);
-
-  // 从磁盘看：新开一个同文件的实例重新读
-  const file = path.join(os.tmpdir(), 'flush-reload-check.json');
-  try {
-    fs.unlinkSync(file);
-  } catch {
-    /* 不存在 */
-  }
-  const s2 = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
-  s2.feed(mk({ origin: 'official', groupOpenid: 'OPEN_C', userOpenid: 'U_C', text: '落盘验证', receivedAt: T0 }));
-  s2.feed(mk({ origin: 'onebot', groupId: '1003', userId: 'u3', text: '落盘验证', receivedAt: T0 + 100 }));
-
-  const s3 = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
-  check('重新加载后群映射还在', s3.byGroupId('1003')?.group_openid === 'OPEN_C', s3.byGroupId('1003'));
-  check('重新加载后用户映射还在', s3.userByQq('u3')?.user_openid === 'U_C', s3.userByQq('u3'));
-}
-
-console.log('=== 三、已存在映射只更新证据：仍只写一次 ===');
-{
-  const s = fresh();
-  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_D', userOpenid: 'U_D', text: '第一次', receivedAt: T0 }));
-  s.feed(mk({ origin: 'onebot', groupId: '1004', userId: 'u4', text: '第一次', receivedAt: T0 + 100 }));
+  const file = fresh();
+  const s = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+  s.confirmMapping({ group_id: '1003', group_openid: 'OPEN_C' });
 
   writes = 0;
   renames = 0;
-  // 第二次配对同一对群：走 existing 分支
-  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_D', userOpenid: 'U_D2', text: '第二次', receivedAt: T0 + 5000 }));
-  s.feed(mk({ origin: 'onebot', groupId: '1004', userId: 'u4b', text: '第二次', receivedAt: T0 + 5100 }));
+  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_C', userOpenid: 'U_C', text: '内容X', receivedAt: T0 }));
+  s.feed(mk({ origin: 'onebot', groupId: '1003', userId: 'u3', text: '内容X', receivedAt: T0 + 100 }));
 
-  check('仍然只写 1 次盘', writes === 1, `writes=${writes}`);
-}
+  check('不写用户映射（同文不证明身份）', s.userByQq('u3') === undefined, s.userByQq('u3'));
+  check('两次 feed 合计 0 次写盘', writes === 0, `writes=${writes}`);
+  check('群映射没被覆盖', s.byGroupId('1003')?.group_openid === 'OPEN_C', s.byGroupId('1003'));
 
-console.log('=== 四、不配对的消息完全不写盘 ===');
-{
-  const s = fresh();
+  // 显式写入才落盘，且只落一次
   writes = 0;
   renames = 0;
-  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_E', userOpenid: 'U_E', text: '没人回应', receivedAt: T0 }));
-  s.feed(mk({ origin: 'onebot', groupId: '1005', userId: 'u5', text: '完全不同的内容', receivedAt: T0 + 100 }));
+  s.upsertUser({ user_id: 'u3', user_openid: 'U_C', source: 'manual' });
+  check('显式 upsertUser 写一次盘', writes === 1, `writes=${writes}`);
+  check('显式写入后查得到', s.userByQq('u3')?.user_openid === 'U_C', s.userByQq('u3'));
+}
 
-  check('没有配对成功', s.all().length === 0, s.all().length);
+console.log('=== 四、未确认群同文：不学、不写盘 ===');
+{
+  const file = fresh();
+  const s = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+
+  writes = 0;
+  renames = 0;
+  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_D', userOpenid: 'U_D', text: '没人确认', receivedAt: T0 }));
+  s.feed(mk({ origin: 'onebot', groupId: '1004', userId: 'u4', text: '没人确认', receivedAt: T0 + 100 }));
+
+  check('没有腾出映射', s.all().length === 0, s.all().length);
+  check('也没有用户映射', s.userByQq('u4') === undefined, s.userByQq('u4'));
   check('一次盘都没写', writes === 0, `writes=${writes}`);
 }
 
 console.log('=== 五、单独的 upsertUser（非 feed 路径）仍会立刻落盘 ===');
 {
-  const s = fresh();
+  const file = fresh();
+  const s = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+
   writes = 0;
   renames = 0;
   s.upsertUser({ user_id: 'u9', user_openid: 'U_9', source: 'manual' });
   check('外部直接调用会立即写盘', writes === 1, `writes=${writes}`);
+}
+
+console.log('=== 六、落盘后重新加载，数据完整 ===');
+{
+  const file = fresh();
+  const s = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+  s.confirmMapping({ group_id: '1006', group_openid: 'OPEN_F' });
+  s.feed(mk({ origin: 'official', groupOpenid: 'OPEN_F', userOpenid: 'U_F', text: '落盘验证', receivedAt: T0 }));
+  s.feed(mk({ origin: 'onebot', groupId: '1006', userId: 'u6', text: '落盘验证', receivedAt: T0 + 100 }));
+  s.upsertUser({ user_id: 'u6', user_openid: 'U_F', source: 'manual' });
+
+  const s2 = new MappingStore({ file, windowMs: 5000, queueSize: 200 });
+  check('重新加载后群映射还在', s2.byGroupId('1006')?.group_openid === 'OPEN_F', s2.byGroupId('1006'));
+  check('重新加载后用户映射还在（显式写入的那条）', s2.userByQq('u6')?.user_openid === 'U_F', s2.userByQq('u6'));
+  check('群档位随映射一起存', s2.byGroupId('1006')?.capability !== undefined, s2.byGroupId('1006'));
 }
 
 // 还原

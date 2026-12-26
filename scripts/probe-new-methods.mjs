@@ -1,137 +1,79 @@
-// 逐个验证新增的 30 个能力在真实协议端上的可用性与耗时。
-// 只读调用为主；写操作（禁言/改名/头衔）默认不跑。
-// Node 22 内置 WebSocket（undici）
-
-const TOKEN = 'LC3s-ggU8AdWBLu66OZNkUtmsTfzGLdfTs6tJyOgckg';
+// 只读能力探针；仅显式运行时连接真实端点。认证使用统一配置，写操作不在本脚本中。
+import { loadConfig } from '../src/core/config.ts';
+const { onebot } = loadConfig();
+if (!onebot.token || onebot.token.startsWith('Bearer ')) throw new Error('请配置原始 OneBot token');
 const GROUPS = ['1106748379', '834442880'];
 const SELF = '3444282004';
-
-const ws = new WebSocket(`ws://127.0.0.1:3001/?access_token=${TOKEN}`);
+const ws = new WebSocket(onebot.url, { headers: { Authorization: `Bearer ${onebot.token}` } });
 const pending = new Map();
 let seq = 0;
-
-ws.addEventListener('message', (ev) => {
-  const raw = ev.data;
+let readyTimer;
+let rejectReady;
+const ready = new Promise((resolve, reject) => {
+  rejectReady = reject;
+  readyTimer = setTimeout(() => reject(new Error('连接超时')), 15000);
+  ws.addEventListener('open', () => { clearTimeout(readyTimer); resolve(); }, { once: true });
+});
+function disconnect() {
+  clearTimeout(readyTimer);
+  rejectReady(new Error('连接结束'));
+  for (const done of pending.values()) done({ status: 'failed', message: '连接结束' });
+  pending.clear();
+}
+ws.addEventListener('error', disconnect);
+ws.addEventListener('close', disconnect);
+ws.addEventListener('message', ev => {
   let d;
-  try { d = JSON.parse(String(raw)); } catch { return; }
-  if (d.echo && pending.has(d.echo)) {
-    pending.get(d.echo)(d);
-    pending.delete(d.echo);
-  }
+  try { d = JSON.parse(String(ev.data)); } catch { return; }
+  if (pending.has(d.echo)) { const done = pending.get(d.echo); pending.delete(d.echo); done(d); }
 });
-
-const ready = new Promise((res, rej) => {
-  ws.addEventListener('open', () => res(), { once: true });
-  ws.addEventListener('error', (e) => rej(e), { once: true });
-});
-
 function call(action, params = {}, timeout = 20000) {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const echo = `p${++seq}`;
-    const timer = setTimeout(() => {
-      pending.delete(echo);
-      resolve({ ok: false, error: 'timeout' });
-    }, timeout);
-    pending.set(echo, (d) => {
-      clearTimeout(timer);
-      resolve({ ok: d.status === 'ok' || d.retcode === 0, data: d.data, error: d.message || d.wording });
-    });
-    ws.send(JSON.stringify({ action, params, echo }));
+    const timer = setTimeout(() => { pending.delete(echo); resolve({ ok: false, error: 'timeout' }); }, timeout);
+    pending.set(echo, d => { clearTimeout(timer); resolve({ ok: d.status === 'ok' || d.retcode === 0, data: d.data, error: '接口调用失败' }); });
+    try { ws.send(JSON.stringify({ action, params, echo })); }
+    catch { const done = pending.get(echo); pending.delete(echo); done({ status: 'failed' }); }
   });
 }
-
 const results = [];
-async function probe(name, action, params, timeout) {
+async function probe(name, action, params = {}, timeout) {
   const t0 = Date.now();
   const r = await call(action, params, timeout);
   const ms = Date.now() - t0;
-  let summary;
-  if (!r.ok) summary = `FAIL ${r.error}`;
-  else {
-    const d = r.data;
-    if (Array.isArray(d)) summary = `array[${d.length}]` + (d.length ? ` keys=${Object.keys(d[0] ?? {}).length}` : '');
-    else if (d && typeof d === 'object') {
-      const ks = Object.keys(d);
-      summary = `object{${ks.length}} ${ks.slice(0, 6).join(',')}`;
-    } else summary = String(d);
-  }
-  results.push({ name, action, ms, ok: r.ok, summary });
-  console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${String(ms).padStart(5)}ms  ${name.padEnd(26)} ${summary}`);
+  const d = r.data;
+  // 仅打印结构与耗时，get_credentials 等响应不得进入终端。
+  const summary = !r.ok ? `FAIL ${r.error}` : Array.isArray(d) ? `array[${d.length}]` : d && typeof d === 'object' ? `object{${Object.keys(d).length}}` : typeof d;
+  results.push({ name, action, ms, ok: r.ok });
+  console.log(`${r.ok ? 'OK' : 'FAIL'} ${ms}ms ${name} ${summary}`);
   return r;
 }
-
-await ready;
-const g = GROUPS[0];
-
-console.log('=== 元信息 ===');
-await probe('getLoginInfo', 'get_login_info', {});
-await probe('getStatus', 'get_status', {});
-await probe('getVersionInfo', 'get_version_info', {});
-await probe('canSendImage', 'can_send_image', {});
-await probe('canSendRecord', 'can_send_record', {});
-
-console.log('\n=== 社交资料 ===');
-const f = await probe('getFriendList', 'get_friend_list', {});
-await probe('getProfileLike', 'get_profile_like', {});
-await probe('getRecentContact', 'get_recent_contact', { count: 5 });
-await probe('getUnidirectionalFriendList', 'get_unidirectional_friend_list', {});
-await probe('getDoubtFriendsAddRequest', 'get_doubt_friends_add_request', {});
-// 陌生人资料需要真实 QQ 号：优先用好友列表第一个，否则用群主
-let targetUser = null;
-if (f.ok && Array.isArray(f.data) && f.data.length) targetUser = String(f.data[0].user_id);
-else {
-  const m = await call('get_group_member_list', { group_id: Number(g), no_cache: false }, 20000);
-  if (m.ok && Array.isArray(m.data)) {
-    const other = m.data.find((x) => String(x.user_id) !== SELF);
-    if (other) targetUser = String(other.user_id);
+try {
+  await ready;
+  const g = GROUPS[0];
+  for (const action of ['get_login_info', 'get_status', 'get_version_info', 'can_send_image', 'can_send_record']) await probe(action, action);
+  const f = await probe('getFriendList', 'get_friend_list');
+  for (const action of ['get_profile_like', 'get_recent_contact', 'get_unidirectional_friend_list', 'get_doubt_friends_add_request']) await probe(action, action, action === 'get_recent_contact' ? { count: 5 } : {});
+  let targetUser = f.ok && Array.isArray(f.data) && f.data.length ? String(f.data[0].user_id) : null;
+  if (!targetUser) {
+    const members = await call('get_group_member_list', { group_id: Number(g), no_cache: false });
+    if (members.ok && Array.isArray(members.data)) targetUser = members.data.find(x => String(x.user_id) !== SELF)?.user_id;
   }
-}
-if (targetUser) {
-  await probe('getStrangerInfo', 'get_stranger_info', { user_id: Number(targetUser), no_cache: false });
-} else {
-  console.log('SKIP getStrangerInfo（没找到可查的 QQ 号）');
-}
-
-console.log('\n=== 群数据 ===');
-await probe('getGroupHonorInfo', 'get_group_honor_info', { group_id: Number(g), type: 'all' });
-await probe('getGroupFileSystemInfo', 'get_group_file_system_info', { group_id: Number(g) });
-await probe('getGroupAtAllRemain', 'get_group_at_all_remain', { group_id: Number(g) });
-await probe('getGroupShutList', 'get_group_shut_list', { group_id: Number(g) });
-await probe('getGroupInfoEx', 'get_group_info_ex', { group_id: Number(g) });
-
-console.log('\n=== 消息操作（只读部分）===');
-const hist = await probe('getGroupMsgHistory', 'get_group_msg_history', { group_id: Number(g), count: 3 });
-await probe('getFriendMsgHistory', 'get_friend_msg_history', targetUser ? { user_id: Number(targetUser), count: 3 } : { user_id: Number(SELF), count: 3 });
-// 展开合并转发：从历史里找 forward 段
-let fwdId = null;
-if (hist.ok && hist.data?.messages) {
-  for (const m of hist.data.messages) {
-    if (Array.isArray(m.message)) {
-      const seg = m.message.find((s) => s.type === 'forward');
-      if (seg?.data?.id) { fwdId = seg.data.id; break; }
-    }
-  }
-}
-if (fwdId) await probe('getForwardMsg', 'get_forward_msg', { id: fwdId });
-else console.log('SKIP getForwardMsg（历史里没有合并转发消息）');
-
-console.log('\n=== 媒体（需缓存，预期失败）===');
-await probe('getRecord(假id)', 'get_record', { file: 'nonexistent.amr', out_format: 'mp3' }, 15000);
-await probe('getImage(假id)', 'get_image', { file: 'nonexistent.image' }, 15000);
-await probe('getCredentials', 'get_credentials', {});
-
-// 对照组：确认这些 action 名真的存在（不存在的会报 unknown action）
-console.log('\n=== 对照组（不支持的）===');
-await probe('get_online_clients', 'get_online_clients', {});
-await probe('get_group_notice(错名)', 'get_group_notice', { group_id: Number(g) });
-
-console.log('\n=== 汇总 ===');
-const okc = results.filter((r) => r.ok).length;
-console.log(`可用 ${okc}/${results.length}`);
-const slow = results.filter((r) => r.ok && r.ms > 1000).sort((a, b) => b.ms - a.ms);
-if (slow.length) {
-  console.log('慢调用（>1s，别放同步路径）：');
-  for (const s of slow) console.log(`  ${s.ms}ms  ${s.name}`);
-}
-ws.close();
-process.exit(0);
+  if (targetUser) await probe('getStrangerInfo', 'get_stranger_info', { user_id: Number(targetUser), no_cache: false });
+  else console.log('SKIP getStrangerInfo（无查询对象）');
+  for (const action of ['get_group_honor_info', 'get_group_file_system_info', 'get_group_at_all_remain', 'get_group_shut_list', 'get_group_info_ex']) await probe(action, action, { group_id: Number(g), ...(action === 'get_group_honor_info' ? { type: 'all' } : {}) });
+  const hist = await probe('getGroupMsgHistory', 'get_group_msg_history', { group_id: Number(g), count: 3 });
+  await probe('getFriendMsgHistory', 'get_friend_msg_history', { user_id: Number(targetUser ?? SELF), count: 3 });
+  const fwd = hist.ok ? hist.data?.messages?.flatMap(m => Array.isArray(m.message) ? m.message : []).find(s => s.type === 'forward')?.data?.id : null;
+  if (fwd) await probe('getForwardMsg', 'get_forward_msg', { id: fwd });
+  else console.log('SKIP getForwardMsg（历史里没有合并转发）');
+  await probe('getRecord(假id)', 'get_record', { file: 'nonexistent.amr', out_format: 'mp3' }, 15000);
+  await probe('getImage(假id)', 'get_image', { file: 'nonexistent.image' }, 15000);
+  await probe('getCredentials', 'get_credentials');
+  await probe('get_online_clients', 'get_online_clients');
+  await probe('get_group_notice(错名)', 'get_group_notice', { group_id: Number(g) });
+  console.log(`可用 ${results.filter(r => r.ok).length}/${results.length}（包含预期失败的能力对照组）`);
+} catch {
+  console.error('探针连接或执行失败');
+  process.exitCode = 1;
+} finally { disconnect(); ws.close(); }

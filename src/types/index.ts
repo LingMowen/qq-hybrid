@@ -196,6 +196,21 @@ export interface SendResult {
   /** 是否因为映射缺失被拒。 */
   rejectedByMapping?: boolean;
   /**
+   * 是否被本群每分钟条数上限拦下。
+   *
+   * 单独标出来是因为它和「配额不足」不是一回事：配额是平台侧算的，
+   * 这个是我们在发出去之前自己拦的，两条腿都还没试过。
+   * 换通道也一样拦，所以 dispatcher 见到它不会回退。
+   */
+  rateLimited?: boolean;
+  /**
+   * 被判为「和刚发过的内容重复」而丢弃。
+   *
+   * 这种丢弃是**静默成功**：上层不该再补一句「发送失败」，否则重复检测反而
+   * 制造出新消息。所以 ok 保持 true，只是群里什么都不会出现。
+   */
+  deduped?: boolean;
+  /**
    * 这条消息实际从哪条通道发出去的。
    *
    * 两条通道对应**两个不同的 QQ 号**（官方机器人 / OneBot 机器人），
@@ -363,6 +378,14 @@ export interface UnifiedInteraction {
   groupMemberOpenid?: string;
   /** 用户 openid（仅单聊）。 */
   userOpenid?: string;
+  /**
+   * 群内角色。
+   *
+   * 官方互动事件本身不带角色，只有 openid；NapCat 那条腿不在线时
+   * `getGroupMemberInfo` 也查不了。由框架按 `config.admin` 名单补齐，
+   * 插件只读这一个字段，不必各自去猜。
+   */
+  role?: 'owner' | 'admin' | 'member';
   /** 频道 / 子频道（仅频道）。 */
   guildId?: string;
   channelId?: string;
@@ -471,6 +494,21 @@ export interface Config {
     token: string;
     /** 机器人自身 QQ 号，用于过滤自己发的消息。 */
     selfId: string;
+    /**
+     * 是否允许用这个真实 QQ 号**发消息**。默认 false。
+     *
+     * 关掉之后这条腿只剩「操作」能力：
+     *
+     * - 挡下：私聊发送（send_private_msg / send_msg）、群聊纯文本与纯 text 段
+     *   （send_group_msg），以及官方失败后的自动回退。
+     * - 照常：**含 `at` 段**的群消息（@全体、入群欢迎 @新人——官方腿发不了任意 @，
+     *   这是它唯一能实现的通道）、撤回、禁言、踢人、入群审核、群资料与成员查询。
+     *
+     * 为什么默认关：这个号是**用户自己的 QQ**，它发言看起来就是本人在群里
+     * 说话，而官方机器人那条腿有明确标识。默认只让官方腿发言，插件才不会
+     * 无意中顶着用户的号开口。
+     */
+    allowSend?: boolean;
   };
   official: {
     appId: string;
@@ -488,6 +526,23 @@ export interface Config {
     /** 待配对队列的最大长度。 */
     queueSize: number;
   };
+  /**
+   * 管理员名单：只在 QQ 号那条腿不在线时兜底。
+   *
+   * 官方互动事件只给 openid，查群内角色要走 QQ 号通道（NapCat）；那条腿
+   * 断了就没人能证明自己是群主，设置面板会把所有人挡在门外。名单里点过名
+   * 的人在这时直接算管理员。在线时不看它——真实角色查得到，名单反而是可能
+   * 过期的猜测，不能盖过真值。
+   *
+   * 这里只放「谁是管理员」，openid ↔ QQ 号的对照表仍然只有
+   * data/group-links.json 的 users 一份。
+   */
+  admin: {
+    /** 管理员 QQ 号。 */
+    qqs: string[];
+    /** 管理员 openid（群里点按钮拿到的是 group_member_openid）。 */
+    openids: string[];
+  };
   plugin: {
     /** 插件目录。 */
     dir: string;
@@ -502,6 +557,15 @@ export interface Config {
     hotReload?: boolean;
     /** 热重载的事件合并窗口（毫秒），默认 300。 */
     hotReloadDebounceMs?: number;
+    /**
+     * 被停用的插件 id。
+     *
+     * 停用不是「不加载」：模块仍在内存里，只是不参与消息、事件、定时任务
+     * 三处分发。这样启停即时生效，也不必把插件的内存状态（冷却表、计数）
+     * 清掉重来。写在这里而不是 data/ 下，是因为它描述的是「这台机器上
+     * 哪些插件不该干活」，属于随仓库走的绿色设置。
+     */
+    disabled?: string[];
   };
   /**
    * 官方通道发不出去时回退到 QQ 号（OneBot）发送。
@@ -510,9 +574,11 @@ export interface Config {
    * 还可能被群管理员单独关掉主动消息；这两类问题换 QQ 号都能发出去。
    *
    * 代价：两条通道是**两个不同的 QQ 号**，回退后群里看到的发送者会变。
+   * 因为回退等于顶着**用户自己的 QQ 号**发言，默认关闭；要这个行为必须
+   * 在 config.json 里显式写 true。
    */
   fallback: {
-    /** 关掉就永远只用官方通道。 */
+    /** 关掉就永远只用官方通道。**默认 false**。 */
     enabled: boolean;
     /**
      * 剩余额度低于这个数就提前回退。
@@ -521,6 +587,18 @@ export interface Config {
      * 让群里看到的消息发送者更连续。
      */
     threshold: number;
+  };
+  send: {
+    /**
+     * 每个群每分钟最多发几条没人触发的消息（管理员触发的不计入）。0 = 不限。
+     */
+    groupPerMinute: number;
+    /**
+     * 同一段内容在这个秒数内重复出现就不再发。0 = 关闭。
+     *
+     * 只管群消息：私聊是一个人对一个机器人，重复与否由对话本身决定。
+     */
+    dedupeSeconds: number;
   };
   log: {
     level: 'debug' | 'info' | 'warn' | 'error';

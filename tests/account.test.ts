@@ -48,12 +48,34 @@ function fakeTransport(handler: Handler): {
   return { transport, calls };
 }
 
+test('账号层明确区分全群开关与逐人禁言', async () => {
+  const { transport, calls } = fakeTransport(() => ({ ok: true }));
+  const account = new OneBotAccount(transport, { allowSend: true });
+  await account.banMember('101', undefined, 600);
+  await account.banMember('101', undefined, 0);
+  await account.banMember('101', '222', 30);
+  assert.deepEqual(calls.map(({ action, params }) => [action, params]), [
+    ['set_group_whole_ban', { group_id: 101, enable: true }],
+    ['set_group_whole_ban', { group_id: 101, enable: false }],
+    ['set_group_ban', { group_id: 101, user_id: 222, duration: 30 }],
+  ]);
+});
+
+test('账号层拒绝空白和 null 成员号，不发动作', async () => {
+  const { transport, calls } = fakeTransport(() => ({ ok: true }));
+  const account = new OneBotAccount(transport, { allowSend: true });
+  for (const id of ['', '  ', null as never]) {
+    assert.equal((await account.banMember('101', id, 60)).ok, false);
+  }
+  assert.deepEqual(calls, []);
+});
+
 test('getLoginInfo：成功时映射成 camelCase，且 transport 只调一次', async () => {
   const { transport, calls } = fakeTransport(() => ({
     ok: true,
     data: { user_id: 3444282004, nickname: '墨小晓' },
   }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   const info = await account.getLoginInfo();
 
@@ -66,7 +88,7 @@ test('getLoginInfo：成功时映射成 camelCase，且 transport 只调一次',
 
 test('getLoginInfo：失败时返回 undefined，并把原因记进 lastError', async () => {
   const { transport } = fakeTransport(() => ({ ok: false, error: 'OneBot 未连接' }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   const info = await account.getLoginInfo();
 
@@ -80,7 +102,7 @@ test('getLoginInfo：失败时返回 undefined，并把原因记进 lastError', 
 
 test('clearLastError：清空后回到 null', async () => {
   const { transport } = fakeTransport(() => ({ ok: false, error: 'boom' }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   await account.getLoginInfo();
   assert.ok(account.getLastError());
@@ -102,7 +124,7 @@ test('listGroups：成功时逐项走 mapGroupInfo，可选字段不丢', async 
       },
     ],
   }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   const groups = await account.listGroups();
 
@@ -117,7 +139,7 @@ test('listGroups：成功时逐项走 mapGroupInfo，可选字段不丢', async 
 
 test('listGroups：失败返回空数组，但 lastError 能区分「出错」和「真的没群」', async () => {
   const { transport } = fakeTransport(() => ({ ok: false, error: '超时' }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   const groups = await account.listGroups();
 
@@ -134,7 +156,7 @@ test('getStatus：online 与 good 是两个独立维度，不能互相推断', a
     ok: true,
     data: { online: true, good: false, time: 1234 },
   }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   const st = await account.getStatus();
 
@@ -147,7 +169,7 @@ test('连续调多个方法时，transport 调用次数等于方法调用次数�
     if (c.action === 'get_group_list') return { ok: true, data: [] };
     return { ok: true, data: {} };
   });
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   await account.getLoginInfo();
   await account.listGroups();
@@ -162,7 +184,7 @@ test('连续调多个方法时，transport 调用次数等于方法调用次数�
 
 test('参数原样透传给 transport，不做改写', async () => {
   const { transport, calls } = fakeTransport(() => ({ ok: true, data: { group_id: 1, group_name: 'g' } }));
-  const account = new OneBotAccount(transport);
+  const account = new OneBotAccount(transport, { allowSend: true });
 
   await account.getGroupInfo('1106748379');
 

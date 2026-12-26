@@ -14,9 +14,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { PluginContext, PluginHooks } from './context.ts';
-import type { UnifiedNotice, UnifiedRequest, UnifiedInteraction } from '../types/index.ts';
+import type { PluginContext, PluginHooks, PluginSettings } from './context.ts';
+import type { UnifiedMessage, UnifiedNotice, UnifiedRequest, UnifiedInteraction } from '../types/index.ts';
 import { logger } from '../core/log.ts';
+import { runInReplyScope } from './reply-scope.ts';
 
 const log = logger('plugin');
 
@@ -59,11 +60,21 @@ export function discoverPluginDirs(root: string): string[] {
  *
  * 返回 undefined 表示这个插件不可用（缺入口、加载抛错等），已经打过日志。
  */
-export async function loadPlugin(
+async function loadPluginInner(
   root: string,
   id: string,
   makeCtx: (name: string, defaults: Record<string, unknown>) => PluginContext,
-  userConfig: Record<string, unknown> = {}
+  userConfig: Record<string, unknown> = {},
+  /**
+   * 被用户停用的插件 id。
+   *
+   * 停用不是「不加载」而是「加载了但不参与分发」：hooks 照样挂上，
+   * 只是 `enabled=false`，dispatch / 事件 / 定时器三处都会跳过它。
+   * 这样启用/停用只需改一个布尔值，不必把模块重新 import 一遍——
+   * 后者会让插件里已有的内存状态（冷却、计数）全部重来。
+   */
+  disabled: readonly string[] = [],
+  isCurrent: () => boolean = () => true
 ): Promise<LoadedPlugin | undefined> {
   const dir = path.join(root, id);
   const manifestPath = path.join(dir, 'plugin.json');
@@ -88,7 +99,7 @@ export async function loadPlugin(
   let hooks: PluginHooks;
   try {
     // 加时间戳避免模块缓存：重载插件时必须拿到新代码
-    const url = `${pathToFileURL(entryPath).href}?t=${Date.now()}`;
+    const url = `${pathToFileURL(entryPath).href}?t=${Date.now()}-${++importSequence}`;
     hooks = (await import(url)) as PluginHooks;
   } catch (e) {
     log.error(`${id}: 加载入口失败`, { error: (e as Error).message });
@@ -121,68 +132,158 @@ export async function loadPlugin(
     return undefined;
   }
 
+  if (!isCurrent()) return undefined;
   try {
     await hooks.plugin_init?.(ctx);
   } catch (e) {
     log.error(`${id}: plugin_init 抛错`, { error: (e as Error).message });
+    // 初始化失败也可能已经占用了资源；目录锁保持到清理真正结束。
+    await hooks.plugin_cleanup?.(ctx);
     return undefined;
   }
 
   log.info(`已加载 ${id}${manifest.displayName ? `（${manifest.displayName}）` : ''}`);
 
-  return { id, manifest, hooks, ctx, enabled: true };
+  return { id, manifest, hooks, ctx, enabled: !disabled.includes(id) };
 }
 
-/** 超时哨兵。用 Symbol 而不是 null，免得和插件真的返回 null 撞车。 */
-const HOOK_TIMEOUT = Symbol('hook-timeout');
-
-/**
- * 插件钩子最长等待时间。
- *
- * 为什么必须有这条：钩子内部会调协议端接口（发消息、查成员、拉群列表）。
- * OneBot 掉线时这些调用**不是快速失败，而是一直挂着**——没有超时的话，
- * 一个插件卡住就堵死整条分发链，后面的插件连消息都收不到，
- * 现场表现是「所有插件同时失效」，极难归因（踩过）。
- *
- * 超时之后只**停止等待并告警**，不取消插件内部那件事（JS 没有取消语义），
- * 让它自己结束。kakake 的 awaitPluginHandler 是同一个处理方式。
- *
- * 用环境变量 `PLUGIN_HOOK_TIMEOUT_MS` 改，测试里设小值可验证这条路径。
- */
-const HOOK_TIMEOUT_MS = (() => {
+/** 超时只结束等待；真实 Promise 仍登记在实例上，直到它自行结束。 */
+export const PLUGIN_HOOK_TIMEOUT_MS = (() => {
   const v = Number.parseInt(String(process.env.PLUGIN_HOOK_TIMEOUT_MS ?? ''), 10);
   return Number.isFinite(v) && v > 0 ? v : 20_000;
 })();
 
-/**
- * 在超时保护下跑一个插件钩子。
- *
- * run 用函数传入而不是直接给 Promise：直接给 Promise 的话，构造它时就已经
- * 开始执行，超时保护等于从「已经跑了很久」才开始计时。
- */
-async function awaitHook<T>(
-  id: string,
-  what: string,
-  run: () => Promise<T> | T
-): Promise<{ value?: T; timedOut: boolean }> {
+export async function waitBounded<T>(promise: Promise<T>, timeoutMs = PLUGIN_HOOK_TIMEOUT_MS): Promise<{value?: T; timedOut: boolean}> {
+  const timeout = Symbol('timeout');
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const started = Date.now();
-  const guard = new Promise<typeof HOOK_TIMEOUT>((resolve) => {
-    timer = setTimeout(() => resolve(HOOK_TIMEOUT), HOOK_TIMEOUT_MS);
-    // unref：别为了一个定时器把进程钉在事件循环里（测试跑完要能自己退出）
-    timer.unref?.();
-  });
   try {
-    const r = await Promise.race([Promise.resolve().then(run), guard]);
-    if (r === HOOK_TIMEOUT) {
-      log.warn(`${id}: ${what} 超过 ${Date.now() - started}ms 未返回，放弃等待继续分发`, {
-        hint: `可以用 PLUGIN_HOOK_TIMEOUT_MS 调整上限（当前 ${HOOK_TIMEOUT_MS}ms）`,
-      });
-      return { timedOut: true };
-    }
-    return { value: r as T, timedOut: false };
+    const result = await Promise.race([promise, new Promise<typeof timeout>(resolve => {
+      timer = setTimeout(() => resolve(timeout), timeoutMs);
+    })]);
+    return result === timeout ? {timedOut: true} : {value: result as T, timedOut: false};
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+type InstanceState = {paused: boolean; pending: Set<Promise<unknown>>; lifecycle?: Promise<void>; cleaned?: boolean; rootKey?: string};
+const instances = new WeakMap<object, InstanceState>();
+function state(p: object): InstanceState {
+  let value = instances.get(p);
+  if (!value) { value = {paused: false, pending: new Set()}; instances.set(p, value); }
+  return value;
+}
+export function pausePlugin(p: object): void { state(p).paused = true; }
+export function pluginAvailable(p: {enabled: boolean}): boolean { return p.enabled && !state(p).paused; }
+export function trackPluginWork<T>(p: object, run: () => T | Promise<T>): Promise<T> {
+  const s = state(p);
+  const raw = Promise.resolve().then(run);
+  s.pending.add(raw);
+  void raw.then(() => s.pending.delete(raw), () => s.pending.delete(raw));
+  return raw;
+}
+export async function drainPlugin(p: object, timeoutMs = PLUGIN_HOOK_TIMEOUT_MS): Promise<boolean> {
+  const result = await waitBounded(Promise.allSettled([...state(p).pending]), timeoutMs);
+  return !result.timedOut;
+}
+export async function runPluginHook<T>(p: LoadedPlugin, what: string, run: () => T | Promise<T>): Promise<{value?: T; timedOut: boolean}> {
+  if (!pluginAvailable(p)) return {timedOut: false};
+  const r = await waitBounded(trackPluginWork(p, () => pluginAvailable(p) ? run() : undefined as T));
+  if (r.timedOut) log.warn(`${p.id}: ${what} 超过 ${PLUGIN_HOOK_TIMEOUT_MS}ms，停止等待；钩子仍在运行`);
+  return r;
+}
+
+/** 返回前有截止时间，真实 cleanup 只执行一次；迟到任务结束后再清理。 */
+export async function cleanupPlugin(p: LoadedPlugin): Promise<boolean> {
+  const s = state(p);
+  pausePlugin(p);
+  if (s.cleaned) return true;
+  if (!s.lifecycle) {
+    s.lifecycle = (async () => {
+      await Promise.allSettled([...s.pending]);
+      await p.hooks.plugin_cleanup?.(p.ctx);
+      s.cleaned = true;
+    })();
+    if (s.rootKey) {
+      const key = s.rootKey;
+      loading.set(key, s.lifecycle);
+      void s.lifecycle.then(() => { if (loading.get(key) === s.lifecycle) loading.delete(key); }, () => {});
+    }
+    // 不在超时处释放：不能与仍在运行的 cleanup/init 交错。
+    void s.lifecycle.catch(e => log.error(`${p.id}: plugin_cleanup 抛错`, {error: String(e)}));
+  }
+  try {
+    const r = await waitBounded(s.lifecycle);
+    if (r.timedOut) log.warn(`${p.id}: 排空/cleanup 超时，实例保持隔离`);
+    return !r.timedOut;
+  } catch { return false; }
+}
+export async function revivePlugin(p: LoadedPlugin, isCurrent: () => boolean): Promise<boolean> {
+  const s = state(p);
+  if (!s.cleaned || !isCurrent()) return false;
+  s.cleaned = false;
+  s.lifecycle = undefined;
+  let expired = false;
+  const raw = trackPluginWork(p, async () => {
+    if (isCurrent()) await p.hooks.plugin_init?.(p.ctx);
+  });
+  const settled = raw.then(async () => {
+    if (expired || !isCurrent()) await cleanupPlugin(p);
+    if (s.lifecycle) await s.lifecycle;
+  }, async () => { await cleanupPlugin(p); if (s.lifecycle) await s.lifecycle; });
+  if (s.rootKey) {
+    const key = s.rootKey;
+    loading.set(key, settled);
+    void settled.then(() => { if (loading.get(key) === settled) loading.delete(key); }, () => {});
+  }
+  void settled.catch(e => log.error(`${p.id}: 迟到初始化清理失败`, {error: String(e)}));
+  try {
+    const r = await waitBounded(raw);
+    expired = r.timedOut;
+    if (expired || !isCurrent()) return false;
+    s.paused = false;
+    return true;
+  } catch (e) {
+    log.error(`${p.id}: 恢复初始化失败`, {error: String(e)});
+    return false;
+  }
+}
+
+const loading = new Map<string, Promise<unknown>>();
+export function pluginLoadPending(root: string, id: string): boolean { return loading.has(path.resolve(root, id)); }
+let importSequence = 0;
+export async function loadPlugin(
+  root: string, id: string,
+  makeCtx: (name: string, defaults: Record<string, unknown>) => PluginContext,
+  userConfig: Record<string, unknown> = {}, disabled: readonly string[] = [],
+  isCurrent: () => boolean = () => true
+): Promise<LoadedPlugin | undefined> {
+  const key = path.resolve(root, id);
+  if (loading.has(key) || !isCurrent()) return undefined;
+  let expired = false;
+  const raw = loadPluginInner(root, id, makeCtx, userConfig, disabled, () => !expired && isCurrent());
+  const settled = raw.then(async p => {
+    if (p) state(p).rootKey = key;
+    if (p && (expired || !isCurrent())) {
+      // 即使 cleanup 的等待超时，目录锁也不能提前释放。
+      pausePlugin(p);
+      await cleanupPlugin(p);
+      await state(p).lifecycle;
+    }
+  });
+  loading.set(key, settled);
+  void settled.then(() => { if (loading.get(key) === settled) loading.delete(key); }, e => {
+    if (loading.get(key) === settled) loading.delete(key);
+    log.error(`${id}: 初始化收尾失败`, {error: String(e)});
+  });
+  try {
+    const result = await waitBounded(raw);
+    expired = result.timedOut;
+    if (expired) log.warn(`${id}: 初始化超时，目录保持隔离直到初始化和清理完成`);
+    return expired || !isCurrent() ? undefined : result.value;
+  } catch (e) {
+    log.error(`${id}: 加载失败`, {error: String(e)});
+    return undefined;
   }
 }
 
@@ -194,22 +295,27 @@ const DEDICATED_HOOKS: Record<string, { hook: string; label: string }> = {
 };
 /** 把一条消息分发给所有插件，遇到第一个「我处理了」就停。 */
 export async function dispatchMessage(plugins: LoadedPlugin[], msg: unknown): Promise<boolean> {
-  for (const p of plugins) {
-    if (!p.enabled || !p.hooks.plugin_onmessage) continue;
-    const onmsg = p.hooks.plugin_onmessage;
-    try {
-      const r = await awaitHook(p.id, 'plugin_onmessage', () => onmsg(p.ctx, msg as never));
-      // 超时当作「没处理」：后面还有插件要收这条消息，不能因为前一个卡住就吞掉
-      if (r.timedOut) continue;
-      if (r.value === true) {
-        log.debug(`${p.id} 处理了这条消息`);
-        return true;
+  // 整个分发过程都待在「正在处理这条消息」的作用域里：
+  // 插件随后调 sendToGroup* 时，上下文能拿到 msg_id 改走被动回复。
+  // 否则主动消息被群主关掉的群里，插件发什么都出不去。
+  return runInReplyScope(msg as UnifiedMessage, async () => {
+    for (const p of plugins) {
+      if (!pluginAvailable(p) || !p.hooks.plugin_onmessage) continue;
+      const onmsg = p.hooks.plugin_onmessage;
+      try {
+        const r = await runPluginHook(p, 'plugin_onmessage', () => onmsg(p.ctx, msg as never));
+        // 超时当作「没处理」：后面还有插件要收这条消息，不能因为前一个卡住就吞掉
+        if (r.timedOut) continue;
+        if (r.value === true) {
+          log.debug(`${p.id} 处理了这条消息`);
+          return true;
+        }
+      } catch (e) {
+        log.error(`${p.id}: 处理消息抛错`, { error: (e as Error).message });
       }
-    } catch (e) {
-      log.error(`${p.id}: 处理消息抛错`, { error: (e as Error).message });
     }
-  }
-  return false;
+    return false;
+  });
 }
 
 /**
@@ -228,14 +334,14 @@ export async function dispatchEvent(
   event: { type: string; data: unknown }
 ): Promise<void> {
   for (const p of plugins) {
-    if (!p.enabled) continue;
+    if (!pluginAvailable(p)) continue;
     try {
       const dedicated = DEDICATED_HOOKS[event.type];
       if (dedicated) {
         const fn = (p.hooks as Record<string, unknown>)[dedicated.hook];
         if (typeof fn === 'function') {
           const call = fn as (c: never, d: never) => Promise<boolean> | boolean;
-          const r = await awaitHook(p.id, dedicated.hook, () =>
+          const r = await runPluginHook(p, dedicated.hook, () =>
             call(p.ctx as never, event.data as never)
           );
           if (r.timedOut) continue;
@@ -250,7 +356,7 @@ export async function dispatchEvent(
 
       const onevent = p.hooks.plugin_onevent;
       if (!onevent) continue;
-      await awaitHook(p.id, 'plugin_onevent', () => onevent(p.ctx, event));
+      await runPluginHook(p, 'plugin_onevent', () => onevent(p.ctx, event));
     } catch (e) {
       log.error(`${p.id}: 处理事件抛错`, { error: (e as Error).message });
     }
@@ -258,14 +364,36 @@ export async function dispatchEvent(
 }
 /** 卸载全部插件。 */
 export async function unloadAll(plugins: LoadedPlugin[]): Promise<void> {
-  for (const p of plugins) {
-    const cleanup = p.hooks.plugin_cleanup;
-    if (!cleanup) continue;
+  // 先同步关掉所有入口，再等待任一实例，防止等待期间新调用进入其它插件。
+  for (const p of plugins) pausePlugin(p);
+  await Promise.all(plugins.map(p => cleanupPlugin(p)));
+}
+
+/** 设置入口同样参加实例暂停、真实在途登记和钩子截止。 */
+export async function readPluginSettings(p: LoadedPlugin, groupId?: string): Promise<PluginSettings | undefined> {
+  if (!pluginAvailable(p) || !p.hooks.plugin_settings) return undefined;
+  try {
+    const result = await runPluginHook(p, 'plugin_settings', () => p.hooks.plugin_settings!(p.ctx, groupId));
+    return result.timedOut ? undefined : result.value;
+  } catch (e) {
+    log.error(`${p.id}: plugin_settings 失败`, {error: String(e)});
+    return undefined;
+  }
+}
+
+export async function runPluginCommand(p: LoadedPlugin, msg: UnifiedMessage): Promise<boolean> {
+  if (!pluginAvailable(p) || !p.hooks.plugin_onmessage) return false;
+  if (p.hooks.plugin_settings) {
     try {
-      // 卸载也不能无限等：一个卡住的插件不该拦住进程退出
-      await awaitHook(p.id, 'plugin_cleanup', () => cleanup(p.ctx));
+      const result = await runPluginHook(p, 'plugin_settings', () => p.hooks.plugin_settings!(p.ctx, msg.groupId));
+      if (result.timedOut || !pluginAvailable(p)) return false;
+      const matches = result.value?.groups.flatMap(g => g.items).filter(item => item.say === msg.text.trim()) ?? [];
+      // 重复声明按所有权限约束判断，避免较弱声明覆盖较强声明。
+      if (matches.some(item => !p.ctx.allowAtLeast(msg, item.need ?? (item.admin ? 'admin' : 'member')))) return false;
     } catch (e) {
-      log.error(`${p.id}: plugin_cleanup 抛错`, { error: (e as Error).message });
+      log.error(`${p.id}: 指令授权读取失败`, {error: String(e)});
+      return false;
     }
   }
+  return dispatchMessage([p], msg);
 }

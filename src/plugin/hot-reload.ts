@@ -12,12 +12,16 @@
  * 2. **新代码加载失败时保留旧插件**。编辑器保存到一半、语法错误、显式 throw ——
  *    这些都不该让线上功能消失。旧插件继续跑，日志报错，等下次保存再试。
  *
- * 3. **加载成功才替换，且必须原子**。替换点只有一个 `splice`，中间不给任何
- *    消息分发插进来的机会——否则可能出现「旧的已 cleanup、新的还没进数组」的
- *    空窗，那段时间的消息会没有任何插件处理。
+ * 3. **清理前暂停旧实例，加载成功才替换**。替换点只有一个 splice；
+ *    排空和加载期间该插件暂停接收，避免使用正在清理的资源。
  *
  * 依赖一个已存在的事实：`loadPlugin()` 用 `?t=Date.now()` 加载入口，
  * ESM 模块缓存不会挡住新代码（见 loader.ts 的注释）。
+ *
+ * 4. **插件自己的 `data/` 既不参与指纹，也不触发重载**。那里放的是运行状态
+ *    （面板计数、缓存、游标），不是代码。把它算进指纹，就会出现「面板计数 +1
+ *    被当成代码改动」——实测 command-panel 因此每隔几秒原地重载一次，
+ *    日志里几小时攒了几百次 [hot]。状态写入不是保存代码，这条判据必须是硬的。
  *
  * 只在 Windows / macOS 用 `recursive: true`；其它平台退化成逐目录监听。
  */
@@ -26,7 +30,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { logger } from '../core/log.ts';
-import { loadPlugin, type LoadedPlugin } from './loader.ts';
+import { loadPlugin, cleanupPlugin, revivePlugin, pausePlugin, pluginLoadPending, waitBounded, type LoadedPlugin } from './loader.ts';
 import type { PluginContext } from './context.ts';
 
 const log = logger('hot');
@@ -55,6 +59,14 @@ export interface HotReloadOptions {
   plugins: LoadedPlugin[];
   /** 造 ctx 的工厂，与 `HybridCore.loadPlugins()` 里那份保持一致。 */
   makeCtx: (name: string, defaults: Record<string, unknown>) => PluginContext;
+  /**
+   * 当前被停用的插件 id。
+   *
+   * 热重载会重新 loadPlugin，而 loadPlugin 的 enabled 是算出来的——
+   * 不把停用名单一起传进去，重载一次停用的插件就自己复活了。
+   * 传函数而不是数组：名单会在运行中变（启停操作），要读到最新那份。
+   */
+  disabled?: () => readonly string[];
   /** 每个插件的用户配置，key 是插件目录名。 */
   userConfig: Record<string, unknown>;
   /** 合并窗口，默认 300ms。 */
@@ -89,6 +101,8 @@ export function computeDirSig(root: string, id: string): string {
       if (e.name.startsWith('.')) continue;
       const rel = prefix ? `${prefix}/${e.name}` : e.name;
       if (e.isDirectory()) {
+        // 插件根下的 data/ 是运行状态目录，不进指纹（见文件头第 4 条不变量）。
+        if (prefix === '' && e.name === 'data') continue;
         walk(path.join(d, e.name), rel);
         continue;
       }
@@ -111,6 +125,8 @@ export function computeDirSig(root: string, id: string): string {
   return parts.join('|');
 }
 
+export interface ReloadResult { status: 'applied' | 'restored' | 'removed' | 'failed' | 'stopped'; error?: string; }
+
 export class PluginHotReloader {
   private readonly opts: HotReloadOptions;
   private readonly debounceMs: number;
@@ -122,7 +138,8 @@ export class PluginHotReloader {
   private timers = new Map<string, NodeJS.Timeout>();
 
   /** 正在重载的插件。同一时刻只允许一个重载跑，避免 cleanup/load 交错。 */
-  private reloading = new Set<string>();
+  private reloading = new Map<string, Promise<ReloadResult>>();
+  private generation = 0;
 
   /** 重载期间又收到改动的插件，跑完再补一次。 */
   private dirty = new Set<string>();
@@ -181,6 +198,7 @@ export class PluginHotReloader {
   /** 停止监听并清掉所有待跑的重载。 */
   stop(): void {
     this.stopped = true;
+    this.generation++;
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
     for (const w of this.watchers) {
@@ -238,6 +256,9 @@ export class PluginHotReloader {
     if (!id || rest.length === 0) return;
     if (id.startsWith('_')) return; // 以下划线开头的目录 loader 本来就跳过
 
+    // 插件自己的 data/ 是运行状态，写入它不该引起重载（见文件头第 4 条不变量）。
+    if (rest[0] === 'data') return;
+
     this.schedule(id);
   }
 
@@ -270,123 +291,73 @@ export class PluginHotReloader {
    * 给「改了配置马上生效」用：配置写在 config.json，插件目录一个字节都没变，
    * 走文件监听那条路会被指纹比对直接跳过，所以必须有一个显式入口。
    */
-  async reloadOne(id: string): Promise<void> {
-    await this.reload(id);
+  reloadOne(id: string): Promise<ReloadResult> {
+    return this.reload(id);
   }
 
-  /** 重载一个插件。整个过程串行，重入靠 dirty 标记补跑。 */
-  private async reload(id: string): Promise<void> {
-    if (this.stopped) return;
+  async drain(timeoutMs?: number): Promise<boolean> {
+    return !(await waitBounded(Promise.allSettled([...this.reloading.values()]), timeoutMs)).timedOut;
+  }
 
-    if (this.reloading.has(id)) {
-      // 上一次还没跑完，记下待补
+  private reload(id: string): Promise<ReloadResult> {
+    if (this.stopped) return Promise.resolve({status: 'stopped'});
+    const previous = this.reloading.get(id);
+    if (previous) {
       this.dirty.add(id);
-      return;
+      return previous;
     }
-    this.reloading.add(id);
-
-    try {
-      await this.doReload(id);
-    } catch (e) {
-      // doReload 内部已逐段兜底，能到这里说明有意料之外的情况
-      log.error(`${id}: 热重载出现未预期错误`, { error: (e as Error).message });
-    } finally {
-      this.reloading.delete(id);
-      if (this.dirty.delete(id) && !this.stopped) {
-        // 重载期间又改了：补一次，让最终状态是磁盘上的最新代码
-        this.schedule(id);
-      }
-    }
+    const generation = this.generation;
+    const current = () => !this.stopped && generation === this.generation;
+    const task = (async (): Promise<ReloadResult> => {
+      let result: ReloadResult;
+      do {
+        this.dirty.delete(id);
+        result = await this.doReload(id, current);
+      } while (this.dirty.delete(id) && current() && result.status !== 'failed');
+      return result;
+    })().catch((e): ReloadResult => {
+      log.error(`${id}: 热重载失败`, {error: String(e)});
+      return {status: 'failed', error: String(e)};
+    });
+    this.reloading.set(id, task);
+    void task.finally(() => this.reloading.delete(id));
+    return task;
   }
 
-  private async doReload(id: string): Promise<void> {
-    const { root, plugins } = this.opts;
-    const dir = path.join(root, id);
-    const idx = plugins.findIndex((p) => p.id === id);
-    const existing = idx >= 0 ? plugins[idx] : undefined;
-
-    // ① 目录被删了 → 卸载
-    if (!fs.existsSync(dir)) {
-      if (!existing) return;
-      await this.cleanupOne(existing);
-      plugins.splice(idx, 1);
-      log.info(`${id}: 目录已删除，插件已卸载`);
-      return;
+  private async doReload(id: string, current: () => boolean): Promise<ReloadResult> {
+    const {root, plugins} = this.opts;
+    const existing = plugins.find(p => p.id === id);
+    // 停止新消息、事件和框架任务；cleanup 内先等待真实在途 Promise。
+    if (existing) {
+      pausePlugin(existing);
+      if (!(await cleanupPlugin(existing))) return {status: 'failed', error: '旧实例排空或清理未完成，保持隔离'};
     }
-
-    // ② 先卸旧的，再加载新的。
-    //
-    // 顺序绝对不能反。插件把定时器/连接挂在 globalThis 或同一个 key 上是常态
-    // （version-monitor 就是 globalThis[TIMER_KEY]），新旧实例共用同一个槽位：
-    // 如果先 load 新的，新 init 把定时器写进槽位，紧接着旧 cleanup 读同一个槽位
-    // 拿到的就是**新定时器**，clearInterval 把它杀掉——重载后插件彻底不工作了，
-    // 而日志里「启动」和「已停止」紧挨着，看着还挺正常。
-    //
-    // 代价是这里有一段「旧的已停、新的还没上」的空窗。为了不让它变成「功能消失」，
-    // 加载失败时把旧插件重新 init 回来——ESM 模块一旦 import 过就留在内存里，
-    // 磁盘上的文件被覆盖不影响已加载的模块对象，所以旧插件随时可以复活。
-    if (existing) await this.cleanupOne(existing);
-
-    const next = await loadPlugin(
-      root,
-      id,
-      this.opts.makeCtx,
-      // userConfig 是 Record<string, unknown>，索引出来是 unknown，
-      // `unknown ?? {}` 会被归约成 `{} | Record<...>`，只给右半边加断言没用，
-      // 必须整条表达式一起断言。
-      (this.opts.userConfig[id] ?? {}) as Record<string, unknown>
-    );
-
+    if (!current()) return {status: 'stopped'};
+    if (!fs.existsSync(path.join(root, id))) {
+      const idx = plugins.findIndex(p => p.id === id);
+      if (idx >= 0) plugins.splice(idx, 1);
+      return {status: 'removed'};
+    }
+    // 迟到 init 尚未结束时，不能恢复旧 init 或再启动新 init。
+    if (pluginLoadPending(root, id)) return {status: 'failed', error: '初始化仍在运行，目录保持隔离'};
+    const next = await loadPlugin(root, id, this.opts.makeCtx,
+      (this.opts.userConfig[id] ?? {}) as Record<string, unknown>, this.opts.disabled?.() ?? [], current);
+    if (!current()) {
+      if (next) await cleanupPlugin(next);
+      return {status: 'stopped'};
+    }
     if (!next) {
-      // 加载失败：loadPlugin 已经把原因打进日志了
-      if (existing) {
-        await this.reviveOne(existing);
-      } else {
-        log.error(`${id}: 加载失败，这个插件暂时不可用`);
+      if (pluginLoadPending(root, id)) return {status: 'failed', error: '初始化超时，目录保持隔离'};
+      if (existing && await revivePlugin(existing, current)) {
+        log.error(`${id}: 新版本加载失败，已恢复旧版本继续运行`);
+        return {status: 'restored', error: '新版本加载失败，已恢复旧版本'};
       }
-      return;
+      return {status: 'failed', error: '新版本加载失败，旧实例未恢复'};
     }
-
-    // ③ 新版本可用 → 原子替换（旧版已在 ② 之前卸掉了）
-    const nowIdx = plugins.findIndex((p) => p.id === id);
-    if (nowIdx >= 0) {
-      plugins.splice(nowIdx, 1, next);
-    } else {
-      // cleanup 期间数组可能被别处改过，重新定位
-      plugins.push(next);
-    }
-
+    const idx = plugins.findIndex(p => p.id === id);
+    if (idx >= 0) plugins.splice(idx, 1, next);
+    else plugins.push(next);
     log.info(`${id}: 已热重载`);
-  }
-
-  /** 调 plugin_cleanup，异常吞掉但记日志——卸载失败不该阻止替换。 */
-  private async cleanupOne(p: LoadedPlugin): Promise<void> {
-    try {
-      await p.hooks.plugin_cleanup?.(p.ctx);
-    } catch (e) {
-      log.error(`${p.id}: plugin_cleanup 抛错（继续替换）`, {
-        error: (e as Error).message,
-      });
-    }
-  }
-
-  /**
-   * 把已经 cleanup 过的旧插件重新 init 起来。
-   *
-   * 只在「新版本加载失败」时用。此时旧插件的模块对象还在内存里（ESM 缓存），
-   * 磁盘文件被覆盖不影响它，所以重新调一次 plugin_init 就能恢复工作。
-   *
-   * 前提是 plugin_init 可重入——version-monitor 做到了（init 里先 clearInterval
-   * 再 setInterval，重入只会留下一个定时器）。这是本框架对插件的约定。
-   */
-  private async reviveOne(p: LoadedPlugin): Promise<void> {
-    try {
-      await p.hooks.plugin_init?.(p.ctx);
-      log.error(`${p.id}: 新版本加载失败，已恢复旧版本继续运行`);
-    } catch (e) {
-      log.error(`${p.id}: 新版本加载失败，且旧版本恢复失败——插件现在不可用`, {
-        error: (e as Error).message,
-      });
-    }
+    return {status: 'applied'};
   }
 }

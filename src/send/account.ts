@@ -26,6 +26,43 @@ import { SendApi } from './account/send.ts';
 import { ProfileApi } from './account/profile.ts';
 import { MediaApi } from './account/media.ts';
 
+/**
+ * 发送被 `onebot.allowSend` 挡下时给插件看的错误。
+ *
+ * 写这么长是因为它最终会出现在插件日志和群里（插件可能把失败原因发出来），
+ * 必须让人一眼知道该改哪个字段，而不是去翻源码。
+ */
+export const ONEBOT_SEND_DISABLED =
+  'QQ 号聊天发送已关闭（config.json 的 onebot.allowSend 为 false）。' +
+  '需要真实账号发聊天消息就把它改成 true 再重启；@全体/@某人、撤回、禁言、踢人、审核、查询不受这个开关影响。';
+
+/**
+ * 消息段里是否含 `at`。
+ *
+ * 为什么按这个判：`@全体` 和「入群欢迎 @新人」都必须由普通 QQ 号发出
+ * （官方腿不支持任意 @），所以它们天然走 `send_group_msg` 的消息段。
+ * 如果按接口一刀切，禁掉发送就会把这两件事一起禁掉——那不是本次要的语义。
+ * 不能因此认为这里的白名单很大：它只放行**含 at 段的消息段数组**，
+ * 纯字符串和纯 text 段仍然被挡。
+ */
+function hasAtSegment(message: string | unknown[]): boolean {
+  if (!Array.isArray(message)) return false;
+  return message.some((seg) => Boolean(seg) && typeof seg === 'object'
+    && (seg as { type?: unknown }).type === 'at');
+}
+
+/** 构造参数。 */
+export interface OneBotAccountOptions {
+  /**
+   * 是否允许这个账号发消息。默认 false。
+   *
+   * 关掉只挡三个发送接口（send_group_msg / send_private_msg / send_msg），
+   * 其余 47 个操作方法一律不受影响——这正是本次要求的语义：可以操作，
+   * 但不能开口。
+   */
+  allowSend?: boolean;
+}
+
 export class OneBotAccount {
   /** 群成员管理与入群审核 */
   readonly request: RequestApi;
@@ -47,7 +84,11 @@ export class OneBotAccount {
   /** 8 个领域共享的失败记录槽。 */
   private readonly sink = createErrorSink();
 
-  constructor(transport: ActionTransport) {
+  /** 发送开关。挡在转发层，领域类不用各自判断。 */
+  private readonly allowSend: boolean;
+
+  constructor(transport: ActionTransport, opts: OneBotAccountOptions = {}) {
+    this.allowSend = opts.allowSend ?? false;
     this.request = new RequestApi(transport, this.sink);
     this.group = new GroupApi(transport, this.sink);
     this.member = new MemberApi(transport, this.sink);
@@ -70,6 +111,8 @@ export class OneBotAccount {
 
   // ---------- 群成员管理与入群审核 ----------
   banMember(groupId: string, userId: string | undefined, durationSec: number) {
+    if (!Number.isFinite(durationSec)) return Promise.resolve({ ok: false, error: '禁言时长非法' });
+    if (userId === undefined) return this.setGroupWholeBan(groupId, durationSec > 0);
     return this.request.banMember(groupId, userId, durationSec);
   }
   getDoubtFriendsAddRequest() {
@@ -205,18 +248,24 @@ export class OneBotAccount {
     groupId: string,
     message: string | unknown[]
   ) {
+    // 含 @ 段的消息段属于「操作」（@全体、@新人提醒），不随发送开关关闭。
+    if (!this.allowSend && !hasAtSegment(message)) {
+      return Promise.resolve({ ok: false, error: ONEBOT_SEND_DISABLED, messageId: undefined });
+    }
     return this.send.sendGroupMsg(groupId, message);
   }
   sendLike(userId: string, times = 10) {
     return this.send.sendLike(userId, times);
   }
   sendMsg(userId: string, message: string | unknown[]) {
+    if (!this.allowSend) return Promise.resolve({ ok: false, error: ONEBOT_SEND_DISABLED, messageId: undefined });
     return this.send.sendMsg(userId, message);
   }
   sendPrivate(
     userId: string,
     message: string
   ) {
+    if (!this.allowSend) return Promise.resolve({ ok: false, error: ONEBOT_SEND_DISABLED, messageId: undefined });
     return this.send.sendPrivate(userId, message);
   }
 

@@ -1,13 +1,12 @@
 /**
  * 插件上下文：插件能用的一切都从这里拿。
  *
- * 设计要点——插件永远不碰 openid。
- * kakake 的插件拿到的原始事件里只有 group_openid，作者得自己想办法，
- * 我们这套是 OneBot 收、官方发，所以给插件的全是群号和 QQ 号，
- * 发送时由 sendToGroup 自己查映射。插件作者只关心业务。
+ * 普通群发送由 sendToGroup 按群号查映射。官方事件可提供 openid，
+ * 未确认映射时可能没有对应的数字群号或 QQ 号。
  */
 
 import type { ApproveResult, GroupMember, RequestKind, UnifiedMessage, UnifiedNotice, UnifiedRequest, Keyboard, UnifiedInteraction } from '../types/index.ts';
+import { currentReplyMessage } from './reply-scope.ts';
 import type { MappingStore } from '../route/mapping.ts';
 import type {
   OfficialSender,
@@ -16,8 +15,11 @@ import type {
   MediaFileType,
   JoinRequest,
   BotState,
+  ReplyContext,
+  CommandPanelItem,
 } from '../send/official.ts';
 import type { MessageDispatcher } from '../send/dispatch.ts';
+import type { Moderation } from './moderation.ts';
 import type {
   AtAllRemain,
   CanSendResult,
@@ -117,6 +119,15 @@ export interface PluginConfigItem {
 
 export type PluginConfigSchema = PluginConfigItem[];
 
+/**
+ * 谁能用这一项。
+ *
+ * 四档从低到高：群成员 < 群管理员 < 群主 < 机器人管理员。
+ * 判「够不够」用 `ctx.userLevel(msg)` 拿到实际等级后比大小，不要在插件里
+ * 自己重新判一遍——两套判据必然跑偏。
+ */
+export type PluginNeed = 'member' | 'admin' | 'owner' | 'botAdmin';
+
 export interface PluginSettingItem {
   /** 按钮文字。**不超过 5 字**：群里窄按钮，再长就被截。 */
   label: string;
@@ -124,6 +135,15 @@ export interface PluginSettingItem {
   say: string;
   /** 这一项当前是否生效。给了就把按钮画成选中样式。 */
   active?: boolean;
+  /**
+   * 这一项谁能点，默认 `member`（所有人）。
+   *
+   * 不够权限的人点了**一句都不回**：面板是管理员触发出来的，普通成员看得见，
+   * 但不能靠点按钮试探出「这里有管理入口」。
+   */
+  need?: PluginNeed;
+  /** 旧写法，等价于 `need: 'admin'`（群主或群管理）。 */
+  admin?: boolean;
 }
 
 export interface PluginSettingsGroup {
@@ -142,6 +162,13 @@ export interface PluginSettingsGroup {
 export interface PluginSettings {
   /** 面板顶部一句话。不写就用 manifest 的 description。 */
   summary?: string;
+  /**
+   * 这个群的「查询入口」已经关掉了：把这些项从官方指令面板里摘掉。
+   *
+   * 由插件自己判断——菜单开没开只有它自己知道（存在它自己的数据文件里），
+   * 注册方去猜只会猜错。
+   */
+  menuDisabled?: boolean;
   groups: PluginSettingsGroup[];
 }
 
@@ -185,6 +212,8 @@ export interface PluginRegistry {
   list(): PluginSummary[];
   get(id: string): Record<string, unknown> | undefined;
   set(id: string, patch: Record<string, unknown>): Promise<SetPluginConfigResult>;
+  /** 启用 / 停用某个插件。立即生效，同时写回 config.json。 */
+  setEnabled(id: string, enabled: boolean): Promise<SetPluginConfigResult>;
   /** 实时问某个插件要它的设置菜单。传了 groupId 才能按群返回当前状态。 */
   settings(id: string, groupId?: string): Promise<PluginSettings | undefined>;
   /** 把一条指令当成用户发的消息交给某个插件。 */
@@ -193,6 +222,8 @@ export interface PluginRegistry {
 
 /** 插件拿到的上下文。 */
 export interface PluginContext {
+  /** 只检查该群官方机器人成员关系，不依赖 QQ 号/网关是否在线。 */
+  isGroupActive(groupIdOrOpenid: string): Promise<boolean>;
   /** 插件自己的名字，用于日志前缀。 */
   readonly name: string;
   /** 插件专属 logger，前缀自动带插件名。 */
@@ -214,7 +245,12 @@ export interface PluginContext {
    * 用户点按钮后，框架会分发 `interaction` 事件，
    * 插件在 `plugin_oninteraction` 里接收，用 `interaction.resolved.buttonData` 区分是哪个按钮。
    */
-  sendToGroupWithKeyboard(groupId: string, text: string, keyboard: Keyboard): Promise<SendAck>;
+  sendToGroupWithKeyboard(
+    groupId: string,
+    text: string,
+    keyboard: Keyboard,
+    reply?: ReplyContext
+  ): Promise<SendAck>;
   /**
    * 发一条 **Markdown**（可同时带按钮）的群消息。
    *
@@ -228,11 +264,103 @@ export interface PluginContext {
    * 链接、图片（`![文字 #宽px #高px](url)`，尺寸可省，图片须公网可访问）、
    * 有序/无序/嵌套列表、块引用、`***` 分割线。**不支持表格**。
    */
-  sendToGroupMarkdown(groupId: string, markdown: string, keyboard?: Keyboard): Promise<SendAck>;
+  sendToGroupMarkdown(
+    groupId: string,
+    markdown: string,
+    keyboard?: Keyboard,
+    reply?: ReplyContext
+  ): Promise<SendAck>;
+  /**
+   * 用 Markdown（可带按钮）回复刚才那条消息。
+   *
+   * 与 `sendToGroupMarkdown` 的区别只有一个：带上原消息的 msg_id 走**被动回复**。
+   * 群主关掉「机器人主动在群聊内发言」的群里，主动消息会被平台拦（40034105），
+   * 而被动回复照样能发——这类群里只能用它。
+   */
+  replyMarkdown(msg: UnifiedMessage, markdown: string, keyboard?: Keyboard): Promise<SendAck>;
+  /**
+   * 用**纯文本 + 按钮**回复刚才那条消息（被动回复）。
+   *
+   * 和 `replyMarkdown` 是同一个道理，区别只在消息形态：Markdown 被平台拒绝时
+   * 这是唯一还能把按钮带出去的退路。之前只有主动版的 `sendToGroupWithKeyboard`，
+   * 于是「主动消息被关」的群里降级路径必然失败，调用方只能干看着。
+   */
+  replyWithKeyboard(msg: UnifiedMessage, text: string, keyboard: Keyboard): Promise<SendAck>;
+  /**
+   * 这个群的官方主动消息现在是什么状态：`blocked` / `ok` / `unknown`。
+   *
+   * 群主关掉「机器人主动在群聊内发言」之后，不带 `msg_id` 的群消息一律被拒，
+   * 只有被动回复能发出去。平台没有查询接口，这个状态是框架撞到错误后记下来的，
+   * 之后一旦有主动消息成功就转成 `ok`。
+   *
+   * **`unknown` 不等于 `ok`**：刚启动时还没发过主动消息，谁也不知道开关开没开。
+   * 插件拿它决定「要不要提醒群主」，把 unknown 当成正常会让提示彻底不出现。
+   */
+  officialProactiveState(groupId: string): 'blocked' | 'ok' | 'unknown';
+  /**
+   * 用互动事件（按钮点击）的 `event_id` 往群里发一条消息。
+   *
+   * 为什么需要它：`ackInteraction` 只能回一个 `{code:0}`，**带不了文字**——
+   * 插件往 `plugin_oninteraction` 里返回字符串，用户那边什么也看不到。
+   * 想让点击有反应，就得用这个 event_id 走被动回复再发一条。
+   *
+   * 只走官方通道：真实账号不认识 event_id。
+   */
+  replyByEvent(groupId: string, eventId: string, text: string): Promise<SendAck>;
+  /**
+   * 用官方通道发一条**主动**消息（不带 `msg_id`）。
+   *
+   * 和 `reply` 的唯一区别就是没有 `msg_id`：平台按主动消息处理，受「允许主动
+   * 发送消息」开关约束。要验证那个开关有没有开，只能用这条——带 `msg_id`
+   * 的回复走被动窗口，永远测不出真相。
+   *
+   * 没有 openid 映射的群一个请求都不发，直接返回失败。
+   */
+  sendGroupProactive(groupId: string, text: string): Promise<SendAck>;
+  /**
+   * 这个人在本插件眼里是什么身份：`member` / `admin` / `owner` / `botAdmin`。
+   *
+   * 机器人管理员来自配置文件（`config.admin.qqs|openids`），优先级最高；
+   * 其余看消息自带的 `role`。**不要在插件里另写一套判据**——两套必然跑偏。
+   */
+  userLevel(msg: UnifiedMessage): PluginNeed;
+  /** 够不够 `need` 这一档。传 `msg` 而不是 userId：官方侧只有 openid。 */
+  allowAtLeast(msg: UnifiedMessage, need?: PluginNeed): boolean;
+  /**
+   * 注册 / 整份替换官方「指令面板」——用户在输入框敲 `/` 时弹出的那个列表。
+   *
+   * 官方硬限制：**一个机器人最多 20 个面板、一个面板最多 20 个元素、
+   * name ≤14 字符（约 7 个汉字）**。`name` 就是「点一下填进输入框的那句话」，
+   * 所以它必须是一条真能跑的指令，不能写成给人看的标题，否则点下去只会
+   * 往输入框里塞一句机器人不认识的废话。
+   *
+   * 传 `panelId` 就整份替换，不传就新建。
+   */
+  syncCommandPanel(input: {
+    panelId?: string;
+    items: CommandPanelItem[];
+    remark?: string;
+    scope?: 'group' | 'c2c' | 'channel' | 'dm';
+    targetType?: 'all' | 'specific';
+    groupOpenids?: string[];
+  }): Promise<{ ok: boolean; panelId?: string; error?: string; skipped?: string[] }>;
+  /** 群号 → 官方 openid；未显式确认绑定时返回 undefined。 */
+  groupOpenid(groupId: string): string | undefined;
+  /** 列出已有的指令面板（调试与「已注册」回执用）。 */
+  listCommandPanels(scope?: 'group' | 'c2c' | 'channel' | 'dm'): Promise<
+    Array<{
+      panel_id: string;
+      scope?: string;
+      target_type?: string;
+      panel?: { items?: CommandPanelItem[]; remark?: string };
+    }>
+  >;
+  /** 删掉一个指令面板。 */
+  deleteCommandPanel(panelId: string): Promise<{ ok: boolean; error?: string }>;
   /**
    * 回复刚才那条消息所在的群/人。
    *
-   * 群消息走官方机器人（没配对时退回真实账号），私聊走真实账号——
+   * 群消息由 dispatcher 按绑定状态与发送策略选路，私聊走真实账号——
    * 私聊没有官方那条路（官方要求对方先说过话，且只认 openid）。
    */
   reply(msg: UnifiedMessage, text: string): Promise<SendAck>;
@@ -248,7 +376,7 @@ export interface PluginContext {
    * 撤回一条**单聊**消息。传 QQ 号，不传 openid。
    *
    * 官方侧只能撤自己发的。与群消息撤回不同，这里必须知道跟谁的单聊
-   * ——所以要求这个人有过往来消息（映射里才有 openid）。
+   * ——所以必须先由可信操作者核对 QQ 号与 openid，并显式写入用户绑定。
    */
   deletePrivateMessage(userId: string, messageId: string): Promise<SendAck>;
 
@@ -352,11 +480,21 @@ export interface PluginContext {
    *
    * 为什么需要反向：按钮回调（`INTERACTION_CREATE`）里**只有 `groupOpenid`，
    * 没有群号**，而所有发送方法要的都是群号。没有这层反查，多级菜单点完
-   * 就回不了话。查不到（群还没配对）返回 undefined，不要猜。
+   * 就回不了话。查不到（群尚未显式确认绑定）返回 undefined，不要猜。
    */
   resolveGroupByOpenid(
     groupOpenid: string
   ): { groupId: string; capability: string } | undefined;
+
+  /**
+   * 群号 → 官方群 openid。
+   *
+   * 回调按钮（`action.type=1`）在只跑 WebSocket、没配 HTTP 回调地址的机器人上
+   * 一点就报「请求第三方失败」，所以菜单改成了「指令型」按钮：点一下等于发
+   * 一条 `@机器人 版本 正式版`。插件收到的是普通消息，要把它送回原来的菜单
+   * 逻辑，而那条路要用 openid 定位群，所以这里给个反查。
+   */
+  groupOpenidOf(groupId: string): string | undefined;
 
   /**
    * 反查一个用户标识：QQ 号和 openid 都能传，两边都试。
@@ -390,6 +528,14 @@ export interface PluginContext {
    * `ok:true, reloaded:false`——改动已存，重启后会生效。
    */
   setPluginConfig(id: string, patch: Record<string, unknown>): Promise<SetPluginConfigResult>;
+  /**
+   * 启用 / 停用某个插件。
+   *
+   * 停用后它的消息处理、事件处理、定时任务全部不再执行，但模块仍留在
+   * 内存里——再启用时不必重新加载，插件自己的内存状态（冷却表、计数）
+   * 也还在。改动会写回 config.json，重启后依然有效。
+   */
+  setPluginEnabled(id: string, enabled: boolean): Promise<SetPluginConfigResult>;
 
   /**
    * 问某个插件要它的「设置菜单」。
@@ -416,6 +562,15 @@ export interface PluginContext {
   handleRequest(kind: RequestKind, flag: string, approve: boolean, reason?: string): Promise<ApproveResult>;
   /** 踢人。 */
   kickMember(groupId: string, userId: string, rejectAddRequest?: boolean): Promise<ApproveResult>;
+  /**
+   * 群管动作的统一入口：撤回 / 禁言 / 踢人。
+   *
+   * 为什么不复用下面的 kickMember / banMember：那两个是「账号动作」，
+   * 只认 QQ 号，等于只能走真实账号。而官方机器人在群管理员身份下
+   * 同样能禁言、踢人、撤回——这里按「真实账号优先，官方兜底」自动选路，
+   * 插件只描述要做什么，不判断该走哪条腿。
+   */
+  readonly moderation: Moderation;
   /** 禁言。durationSec 传 0 解除；不传 userId 则全群。 */
   banMember(groupId: string, userId: string | undefined, durationSec: number): Promise<ApproveResult>;
   /** 退群。dismiss=true 为解散（仅群主）。 */
@@ -648,7 +803,7 @@ export interface PluginContext {
   /**
    * 这个群能不能发按钮。
    *
-   * 按钮是官方机器人独有的能力：没有 openid 映射（还没配对）或者 L3 档
+   * 按钮是官方机器人独有的能力：没有已确认的 openid 绑定或者 L3 档
    * （官方侧收不到任何事件，点了也不会有回调）都算不能。
    * 插件据此决定是画按钮，还是发一份「照着发这句」的文字清单 ——
    * 后者让真实账号那条腿（OneBot）也能用同一套功能。
@@ -859,7 +1014,7 @@ export interface PluginHooks {
    * 框架直接读它，不用回调插件。写法对齐 kakake 的 `plugin_config_schema`，
    * 将来从 kakake 移植插件时，这份声明可以原样搬过来。
    */
-  plugin_config_schema?: PluginConfigSchema;
+  plugin_config_schema?: PluginConfigSchema;
   /**
    * 声明本插件的定时任务（cron 到点由框架调用）。
    *
@@ -887,6 +1042,7 @@ function safeFileName(raw: string): string {
 }
 
 export function createContext(opts: {
+  groupAllowed?: (groupIdOrOpenid: string) => Promise<boolean>;
   name: string;
   mapping: MappingStore;
   sender: OfficialSender;
@@ -895,10 +1051,70 @@ export function createContext(opts: {
   /** 账号操作端，插件里所有审核/踢人/禁言都靠它落地。 */
   account: OneBotAccount;
   config: Record<string, unknown>;
+  /**
+   * 全局配置（`config.json` 整份）。
+   *
+   * 插件要判断「这个人是不是机器人管理员」就得看 `appConfig.admin.qqs` /
+   * `admin.openids`——这些不在插件自己的 config 里。不给的话 `userLevel`
+   * 只能退回群内身份，机器人管理员会被当成普通成员。
+   */
+  appConfig?: Record<string, unknown>;
   /** 插件注册表。不给的话 listPlugins 返回空、setPluginConfig 直接失败。 */
-  registry?: PluginRegistry;
+  registry?: PluginRegistry;  /** 群管通道。不给时撤回/禁言/踢人一律回「这张上下文没有接群管通道」。 */
+  moderation?: Moderation;
+  /**
+   * 该群最近一条**官方腿**群消息的 msg_id。
+   *
+   * 同一句 @ 两条腿都会看到：OneBot 副本先到、先跑插件，官方副本随后被双路
+   * 去重直接丢掉。可被动回复只认官方 msg_id，锚点一丢就退化成主动消息，
+   * 在关掉「机器人主动发言」的群里一律 40034105。所以从 core 那边按群取回来。
+   */
+  officialAnchorOf?: (groupId: string) => { id: string; senderKey: string; at: number } | undefined;
 }): PluginContext {
   const child = logger(opts.name);
+
+  // ─────────────────────── 身份等级 ───────────────────────
+  //
+  // 四档：群成员 < 群管理 < 群主 < 机器人管理员。
+  //
+  // 「机器人管理员」只能来自配置文件（`config.admin.qqs` / `admin.openids`），
+  // 因为它是**机器人的**管理员，不是群里的身份——群里再怎么升官也当不上。
+  // 反过来，`msg.role` 在 OneBot 断线时会被 core 用 admin 名单兜底补成 'admin'
+  // （见 `fallbackAdminRole`），所以先查名单能把这两种情况分开，不会把
+  // 「因为断线被兜底成管理员」的人误认成群管理。
+  const adminCfg = (opts.appConfig?.admin ?? {}) as { qqs?: unknown; openids?: unknown };
+  const botAdminQqs = new Set((Array.isArray(adminCfg.qqs) ? adminCfg.qqs : []).map(String));
+  const botAdminOpenids = new Set((Array.isArray(adminCfg.openids) ? adminCfg.openids : []).map(String));
+  const LEVEL_RANK: Record<PluginNeed, number> = { member: 0, admin: 1, owner: 2, botAdmin: 3 };
+
+  const userLevel = (msg: UnifiedMessage): PluginNeed => {
+    const qq = msg?.userId ? String(msg.userId) : '';
+    const oid = msg?.userOpenid ? String(msg.userOpenid) : '';
+    if ((qq && botAdminQqs.has(qq)) || (oid && botAdminOpenids.has(oid))) return 'botAdmin';
+    const role = (msg as unknown as { role?: string })?.role;
+    if (role === 'owner') return 'owner';
+    if (role === 'admin') return 'admin';
+    return 'member';
+  };
+
+  const allowAtLeast = (msg: UnifiedMessage, need: PluginNeed = 'member') =>
+    LEVEL_RANK[userLevel(msg)] >= (LEVEL_RANK[need] ?? 0);
+  // 没注入群管通道时给一个明确的桩，而不是让插件在运行时撞 undefined。
+  // 报「没有接通道」比报「Cannot read properties of undefined」有用得多。
+  const moderation: Moderation =
+    opts.moderation ?? {
+      targetOf: (msg) => ({
+        groupId: msg.groupId,
+        userId: msg.userId,
+        userOpenid: msg.userOpenid,
+        groupOpenid: msg.groupOpenid,
+        messageId: String(msg.id),
+        origin: msg.origin,
+      }),
+      recall: async () => ({ ok: false, via: 'none', error: '这张上下文没有接群管通道' }),
+      mute: async () => ({ ok: false, via: 'none', error: '这张上下文没有接群管通道' }),
+      kick: async () => ({ ok: false, via: 'none', error: '这张上下文没有接群管通道' }),
+    };
 
   // 下面全部用闭包常量而不是对象字面量的方法。
   //
@@ -911,11 +1127,11 @@ export function createContext(opts: {
    *
    * 两条腿各有取舍，所以按能力从强到弱降级：
    *   ① 有 openid 映射 → 官方机器人（能带按钮、菜单，群里看得到官方身份）
-   *   ② 没映射，或官方腿确定失败 → 真实账号（一定能发，但没有官方专属能力）
+   *   ② 没映射，或官方腿确定失败 → 按发送策略尝试真实账号（没有官方专属能力）
    *   ③ 都失败 → 返回错误，由插件决定怎么处理
    *
-   * 之前这里只有官方腿，没有映射就直接失败——而映射要靠两条腿同时看到同一条
-   * 消息才能建立，等于新群永远发不出第一条消息。降级把死锁解开了。
+   * 群绑定必须由可信操作者核对后通过 confirmMapping 显式确认；
+   * 两条通道看到相同消息不会自动建立绑定。全部发送路径仍受群门禁约束。
    */
   /**
    * 往群里发一条文本。
@@ -927,12 +1143,28 @@ export function createContext(opts: {
    * 还把「内容有问题」这个真因伪装成成功。所以只有配额与权限问题才换路：
    *   - 额度耗尽 / 频控 / 被动回复超限 → 官方发不了，QQ 号能发
    *   - 群管理员关了主动消息（40034105）→ 同理
-   *   - 群还没配对（无 openid）→ QQ 号只要群号就能发
+   *   - 群尚未显式确认绑定（无 openid）→ 由 dispatcher 决定是否可用账号通道
    *
    * 其余失败原样返回，由插件决定怎么告诉用户。
    */
-  const sendToGroup = async (groupId: string, text: string): Promise<SendAck> => {
-    const r = await opts.dispatcher.sendGroup(String(groupId), text);
+  /**
+   * 调用方没给 reply 时，看这次发送是不是发生在「处理某条消息」的过程中。
+   *
+   * 是的话就带上那条消息的 msg_id 走被动回复——群主关掉「机器人主动在群聊内发言」
+   * 之后，这是唯一能把消息送进群的路。定时推送这类没有来消息可锚的发送，
+   * 作用域里是空的，照旧走主动。
+   */
+  const autoReply = (groupId: string): ReplyContext | undefined => {
+    const m = currentReplyMessage(groupId);
+    if (!m) return undefined;
+    const fromAdmin = allowAtLeast(m, 'admin');
+    return m.origin === 'official' && m.id
+      ? { msgId: m.id, fromAdmin }
+      : fromAdmin ? { fromAdmin } : undefined;
+  };
+
+  const sendToGroup = async (groupId: string, text: string, reply?: ReplyContext): Promise<SendAck> => {
+    const r = await opts.dispatcher.sendGroup(String(groupId), text, reply ?? autoReply(String(groupId)));
 
     if (!r.ok) {
       child.warn(`群 ${groupId} 发送失败`, {
@@ -954,7 +1186,7 @@ export function createContext(opts: {
     const openid = opts.mapping.userByQq(String(userId))?.user_openid;
     if (!openid) {
       child.warn(`用户 ${userId} 没有 openid 映射，单聊撤回发不出去`, {
-        hint: '需要这个人和机器人有过往来消息才能学到映射',
+        hint: '需要可信操作者核对 QQ 号与 openid 后显式写入用户绑定；聊天不会自动绑定',
       });
       return { ok: false, error: `用户 ${userId} 无 openid 映射` };
     }
@@ -980,7 +1212,7 @@ export function createContext(opts: {
     url: string,
     fileType: MediaFileType = 1
   ): Promise<SendAck> => {
-    const r = await opts.sender.sendGroupMedia(String(groupId), url, fileType);
+    const r = await opts.dispatcher.sendGroupMedia(String(groupId), url, fileType);
     if (!r.ok) {
       child.warn(`群富媒体发送失败：${r.error}`);
       return { ok: false, error: r.error ?? '发送失败' };
@@ -1043,12 +1275,13 @@ export function createContext(opts: {
   const sendToGroupWithKeyboard = async (
     groupId: string,
     text: string,
-    keyboard: Keyboard
+    keyboard: Keyboard,
+    reply?: ReplyContext
   ): Promise<SendAck> => {
     const link = opts.mapping.byGroupId(groupId);
     if (!link) {
       child.warn(`群 ${groupId} 没有 openid 映射，按钮消息发不出去`, {
-        hint: '需要该群先产生一条两路都能看到的消息来配对',
+        hint: '需要可信操作者核对群号与 openid 后显式确认绑定；同文消息不会自动绑定',
       });
       return { ok: false, error: `群 ${groupId} 无映射，无法发送按钮消息` };
     }
@@ -1059,7 +1292,12 @@ export function createContext(opts: {
     }
 
     try {
-      const r = await opts.sender.sendGroup(groupId, text, undefined, keyboard);
+      const r = await opts.dispatcher.sendGroupWithKeyboard(
+        groupId,
+        text,
+        keyboard,
+        reply ?? autoReply(String(groupId))
+      );
       if (!r.ok) {
         child.warn(`按钮消息发送失败`, { error: r.error });
         return { ok: false, messageId: r.messageId, error: r.error, via: 'official' };
@@ -1083,12 +1321,13 @@ export function createContext(opts: {
   const sendToGroupMarkdown = async (
     groupId: string,
     markdown: string,
-    keyboard?: Keyboard
+    keyboard?: Keyboard,
+    reply?: ReplyContext
   ): Promise<SendAck> => {
     const link = opts.mapping.byGroupId(String(groupId));
     if (!link) {
       child.warn(`群 ${groupId} 没有 openid 映射，Markdown 发不出去`, {
-        hint: '需要该群先产生一条两路都能看到的消息来配对',
+        hint: '需要可信操作者核对群号与 openid 后显式确认绑定；同文消息不会自动绑定',
       });
       return { ok: false, error: `群 ${groupId} 无映射，无法发送 Markdown` };
     }
@@ -1099,7 +1338,12 @@ export function createContext(opts: {
     }
 
     try {
-      const r = await opts.sender.sendGroupMarkdown(String(groupId), markdown, undefined, keyboard);
+      const r = await opts.dispatcher.sendGroupMarkdown(
+        String(groupId),
+        markdown,
+        keyboard,
+        reply ?? autoReply(String(groupId))
+      );
       if (!r.ok) {
         child.warn('Markdown 发送失败', { error: r.error });
         return { ok: false, messageId: r.messageId, error: r.error, via: 'official' };
@@ -1113,14 +1357,254 @@ export function createContext(opts: {
 
 
   /**
+   * 用 Markdown（可带按钮）被动回复刚才那条群消息。
+   *
+   * 只走官方通道，不做降级：真实账号发不了 markdown，也挂不了按钮。
+   * 没映射或没有 msg_id 时直接失败并说明原因，不静默退成主动消息——
+   * 那会撞上 40034105，而调用方会以为「按钮没生效」。
+   */
+  /**
+   * 构造被动回复上下文。
+   *
+   * 官方腿自己的消息直接用它自己的 id；但同一句 @ 常常是 OneBot 副本先到、
+   * 先跑插件，官方副本随后被去重丢掉——而被动回复只认官方 msg_id。
+   * 这时按群回退到最近一条官方锚点，并要求发送者对得上，避免挂到别人头上。
+   */
+  const replyCtxOf = (
+    msg: UnifiedMessage,
+    groupId: string,
+    fromAdmin: boolean
+  ): ReplyContext | undefined => {
+    if (msg.origin === 'official' && msg.id) return { msgId: msg.id, fromAdmin };
+    const a = opts.officialAnchorOf?.(groupId);
+    if (a && (!a.senderKey || !msg.senderKey || a.senderKey === msg.senderKey)) {
+      return { msgId: a.id, fromAdmin };
+    }
+    return fromAdmin ? { fromAdmin } : undefined;
+  };
+
+  const replyMarkdown = async (
+    msg: UnifiedMessage,
+    markdown: string,
+    keyboard?: Keyboard
+  ): Promise<SendAck> => {
+    const groupId = String(msg.groupId ?? '');
+    if (!groupId) {
+      return { ok: false, error: '这条消息不在群里，Markdown 只能发群' };
+    }
+    const link = opts.mapping.byGroupId(groupId);
+    if (!link) {
+      child.warn(`群 ${groupId} 没有 openid 映射，被动 Markdown 发不出去`);
+      return { ok: false, error: `群 ${groupId} 无映射，无法发送 Markdown` };
+    }
+    const fromAdmin = allowAtLeast(msg, 'admin');
+    const rc = replyCtxOf(msg, groupId, fromAdmin);
+    try {
+      const r = await opts.dispatcher.sendGroupMarkdown(groupId, markdown, keyboard, rc);
+      if (!r.ok) {
+        child.warn('被动 Markdown 发送失败', { error: r.error });
+        return { ok: false, messageId: r.messageId, error: r.error, via: 'official' };
+      }
+      return { ok: true, messageId: r.messageId, via: 'official' };
+    } catch (e) {
+      child.error('被动 Markdown 发送异常', { error: (e as Error).message });
+      return { ok: false, error: (e as Error).message };
+    }
+  };
+
+  /**
+   * 用「纯文本 + 按钮」被动回复刚才那条群消息。
+   *
+   * 与 `replyMarkdown` 只差消息形态（`msg_type` 不带 markdown）。
+   * 存在的理由：主动消息被关的群里，Markdown 卡片一旦被平台拒，
+   * 退路也必须是**被动**的，否则整条链路彻底没有出路。
+   */
+  const replyWithKeyboard = async (
+    msg: UnifiedMessage,
+    text: string,
+    keyboard: Keyboard
+  ): Promise<SendAck> => {
+    const groupId = String(msg.groupId ?? '');
+    if (!groupId) {
+      return { ok: false, error: '这条消息不在群里，按钮消息只能发群' };
+    }
+    const link = opts.mapping.byGroupId(groupId);
+    if (!link) {
+      child.warn(`群 ${groupId} 没有 openid 映射，被动按钮消息发不出去`);
+      return { ok: false, error: `群 ${groupId} 无映射，无法发送按钮消息` };
+    }
+    const fromAdmin = allowAtLeast(msg, 'admin');
+    const rc = replyCtxOf(msg, groupId, fromAdmin);
+    try {
+      const r = await opts.dispatcher.sendGroupWithKeyboard(groupId, text, keyboard, rc);
+      if (!r.ok) {
+        child.warn('被动按钮消息发送失败', { error: r.error });
+        return { ok: false, messageId: r.messageId, error: r.error, via: 'official' };
+      }
+      return { ok: true, messageId: r.messageId, via: 'official' };
+    } catch (e) {
+      child.error('被动按钮消息发送异常', { error: (e as Error).message });
+      return { ok: false, error: (e as Error).message };
+    }
+  };
+
+  /**
+   * 用按钮点击事件的 event_id 往群里发一条消息。
+   *
+   * 官方对 `INTERACTION_CREATE` 的回执只收 `{code}`，没有文字字段，
+   * 所以「点一下有点反应」只能靠这条：拿 event_id 当被动回复的锚点。
+   */
+  const replyByEvent = async (
+    groupId: string,
+    eventId: string,
+    text: string
+  ): Promise<SendAck> => {
+    if (!groupId) return { ok: false, error: '没有群号，event 回复发不出去' };
+    if (!eventId) return { ok: false, error: '没有 eventId，event 回复发不出去' };
+    const link = opts.mapping.byGroupId(String(groupId));
+    if (!link) {
+      child.warn(`群 ${groupId} 没有 openid 映射，event 回复发不出去`);
+      return { ok: false, error: `群 ${groupId} 无映射` };
+    }
+    try {
+      const r = await opts.dispatcher.sendGroupByEvent(String(groupId), eventId, text);
+      if (!r.ok) {
+        child.warn('event 被动回复失败', { groupId, error: r.error });
+        return { ok: false, messageId: r.messageId, error: r.error, via: 'official' };
+      }
+      return { ok: true, messageId: r.messageId, via: 'official' };
+    } catch (e) {
+      child.error('event 被动回复异常', { error: (e as Error).message });
+      return { ok: false, error: (e as Error).message };
+    }
+  };
+
+  /**
+   * 官方通道发一条主动消息：显式传一个**没有 msgId** 的 ReplyContext。
+   *
+   * 不能直接用 `sendToGroup`：它会在 reply 为空时套 `autoReply`，把当前这条
+   * 群消息的 msg_id 填进去，于是又变回被动回复——测出来的永远是「通」，跟
+   * 群主有没有开主动消息开关毫无关系。
+   */
+  const sendGroupProactive = async (groupId: string, text: string): Promise<SendAck> => {
+    if (!groupId) return { ok: false, error: '没有群号，主动消息发不出去' };
+    const link = opts.mapping.byGroupId(String(groupId));
+    if (!link) {
+      child.warn(`群 ${groupId} 没有 openid 映射，主动消息发不出去`);
+      return { ok: false, error: `群 ${groupId} 无映射` };
+    }
+    try {
+      const r = await opts.dispatcher.sendGroup(String(groupId), text, { fromAdmin: true });
+      if (!r.ok) {
+        child.warn('主动消息发送失败', { groupId, error: r.error });
+        return { ok: false, error: r.error, via: 'official' };
+      }
+      return { ok: true, messageId: r.messageId, via: 'official' };
+    } catch (e) {
+      child.error('主动消息发送异常', { error: (e as Error).message });
+      return { ok: false, error: (e as Error).message };
+    }
+  };
+
+  /**
+   * 注册 / 整份替换官方指令面板。
+   *
+   * 只认官方通道：这条腿才有 /v2/panels。没有 openid 映射的群照样能建**全局**
+   * 面板（`target_type=all`），因为面板是挂在机器人身上的，不是挂在群上的。
+   */
+  const syncCommandPanel = async (input: {
+    panelId?: string;
+    items: CommandPanelItem[];
+    remark?: string;
+    scope?: 'group' | 'c2c' | 'channel' | 'dm';
+    targetType?: 'all' | 'specific';
+    groupOpenids?: string[];
+  }): Promise<{ ok: boolean; panelId?: string; error?: string; skipped?: string[] }> => {
+    const skipped: string[] = [];
+    const items: CommandPanelItem[] = [];
+    const panelLength = (text: string): number => [...text].reduce((n, ch) => n + (ch.codePointAt(0)! > 127 ? 2 : 1), 0);
+    const clipDescription = (text: string): string => {
+      let result = '', used = 0;
+      for (const ch of text) {
+        const width = panelLength(ch);
+        if (used + width > 30) break;
+        result += ch;
+        used += width;
+      }
+      return result;
+    };
+    for (const raw of input.items ?? []) {
+      const name = String(raw?.name ?? '').trim();
+      // 超长的不截断：截断出来是一条半截指令，点了必然发错话。
+      // 宁可不注册，也要在回执里说清哪几项被跳过了。
+      if (!name || panelLength(name) > 14) {
+        if (name) skipped.push(name);
+        continue;
+      }
+      items.push({
+        type: raw.type === 'link' ? 'link' : 'command',
+        name,
+        desc: raw.desc ? clipDescription(String(raw.desc)) : undefined,
+        only_admin: raw.only_admin,
+        link: raw.link,
+      });
+      if (items.length >= 20) break;
+    }
+    if (!items.length) return { ok: false, error: '没有可注册的项（都超长或为空）', skipped };
+
+    if (input.panelId) {
+      const r = await opts.sender.updateCommandPanel(input.panelId, items, input.remark);
+      return { ok: r.ok, panelId: input.panelId, error: r.error, skipped };
+    }
+    const r = await opts.sender.createCommandPanel({
+      scope: input.scope ?? 'group',
+      targetType: input.targetType ?? 'all',
+      groupOpenids: input.groupOpenids,
+      items,
+      remark: input.remark,
+    });
+    return { ok: r.ok, panelId: r.panelId, error: r.error, skipped };
+  };
+
+  const listCommandPanels = async (scope: 'group' | 'c2c' | 'channel' | 'dm' = 'group') => {
+    try {
+      return await opts.sender.listCommandPanels(scope);
+    } catch (e) {
+      child.warn('列指令面板失败', { error: (e as Error).message });
+      return [];
+    }
+  };
+
+  const deleteCommandPanel = async (panelId: string) => {
+    try {
+      return await opts.sender.deleteCommandPanel(panelId);
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
+  };
+
+  /**
    * 回一条消息。
    *
-   * 群消息走官方机器人（能带按钮/菜单这类能力），没配对时退回 OneBot；
+   * 群消息由 dispatcher 按已确认绑定与发送策略选择官方机器人或 OneBot；
    * 私聊没有官方那条路可走（官方要求对方先说过话且只认 openid），
    * 直接用真实账号发 —— 所以私聊反而是最稳的一条通道。
    */
   const reply = async (msg: UnifiedMessage, text: string): Promise<SendAck> => {
-    if (msg.groupId) return sendToGroup(msg.groupId, text);
+    if (msg.kind === 'group' && !msg.groupId) {
+      return { ok: false, error: '群消息缺少群号，无法回复，请先确认群映射' };
+    }
+    if (msg.groupId) {
+      // 官方侧的消息带着平台的 msg_id：带上它才是「被动回复」。
+      // 不带就退化成主动消息——群主一关「机器人主动在群聊内发言」，
+      // 立刻 40034105，而这类群里偏偏只有被动回复能发出去。
+      // 官方侧 msg.id 就是平台 msg_id（见 recv/official.ts handleMessage）。
+      // 与命令授权使用同一身份等级；配置中的 botAdmin 即使群内 role=member
+      // 也保留业务限流豁免。普通成员不会因回复路径而获得管理员身份。
+      const fromAdmin = allowAtLeast(msg, 'admin');
+      const rc = replyCtxOf(msg, msg.groupId, fromAdmin);
+      return sendToGroup(msg.groupId, text, rc);
+    }
 
     // 私聊：必须知道发给谁。userId 在 OneBot 侧就是真实 QQ 号，可直接用。
     if (!msg.userId) {
@@ -1149,6 +1633,12 @@ export function createContext(opts: {
     return { groupId: link.group_id, capability: link.capability };
   };
 
+  const groupOpenidOf = (groupId: string) => {
+    const key = String(groupId ?? '').trim();
+    if (!key) return undefined;
+    return opts.mapping.byGroupId(key)?.group_openid;
+  };
+
   /**
    * 用户标识反查。先当 QQ 号查，查不到再当 openid 查。
    *
@@ -1165,8 +1655,8 @@ export function createContext(opts: {
     return undefined;
   };
 
-  // 账号动作全部直通 OneBotAccount：协议细节（sub_type、user_id 转数字、
-  // 全群禁言不传 user_id）已经在那边处理过，这里再写一遍只会两处走样。
+  // 账号动作保留 OneBotAccount 的参数语义；全群禁言要显式调用
+  // setGroupWholeBan，不能给逐人 set_group_ban 省略 user_id。
   const handleRequest = (
     kind: RequestKind,
     flag: string,
@@ -1184,7 +1674,12 @@ export function createContext(opts: {
     groupId: string,
     userId: string | undefined,
     durationSec: number
-  ): Promise<ApproveResult> => opts.account.banMember(groupId, userId, durationSec);
+  ): Promise<ApproveResult> => {
+    if (!Number.isFinite(durationSec)) return Promise.resolve({ ok: false, error: '禁言时长非法' });
+    return userId === undefined
+      ? opts.account.setGroupWholeBan(groupId, durationSec > 0)
+      : opts.account.banMember(groupId, userId, durationSec);
+  };
 
   const leaveGroup = (groupId: string, dismiss?: boolean): Promise<ApproveResult> =>
     opts.account.leaveGroup(groupId, dismiss);
@@ -1193,6 +1688,15 @@ export function createContext(opts: {
   const listGroups = () => opts.account.listGroups();
 
   const getGroupInfo = (groupId: string) => opts.account.getGroupInfo(groupId);
+
+  /**
+   * 群号 → 官方 openid。
+   *
+   * 面板要用它决定「挂给哪个群」：不传 openid 就是全局面板，机器人所在的
+   * 每个群打「/」都会弹出来，在不支持的群里点了只会没反应。
+   */
+  const groupOpenid = (groupId: string): string | undefined =>
+    opts.mapping.byGroupId(groupId)?.group_openid;
 
   // 群文件与按 ID 查消息同样直通账号端：协议细节（busid、folder_id 前导斜杠、
   // 20 秒超时、message_id 转字符串）都在那边处理，插件层只做转发。
@@ -1213,11 +1717,22 @@ export function createContext(opts: {
 
   return {
     name: opts.name,
+    isGroupActive: (key) => opts.groupAllowed ? opts.groupAllowed(String(key)) : Promise.resolve(true),
     logger: child,
     config: opts.config,
     sendToGroup,
     sendToGroupWithKeyboard,
     sendToGroupMarkdown,
+    replyMarkdown,
+    replyWithKeyboard,
+  replyByEvent,
+  sendGroupProactive,
+    userLevel,
+    allowAtLeast,
+    syncCommandPanel,
+    groupOpenid,
+    listCommandPanels,
+    deleteCommandPanel,
     reply,
     sendPrivate: async (userId: string, text: string): Promise<SendAck> => {
       try {
@@ -1230,8 +1745,10 @@ export function createContext(opts: {
     },
     resolveGroup,
     resolveGroupByOpenid,
+    groupOpenidOf,
     resolveUser,
     handleRequest,
+    moderation,
     kickMember,
     banMember,
     leaveGroup,
@@ -1264,6 +1781,9 @@ export function createContext(opts: {
       return link.capability !== 'L3';
     },
 
+    // 主动消息权限没有查询接口，是发送层撞到 40034105 之后学回来的，这里只转出去
+    officialProactiveState: (groupId: string) => opts.sender.proactiveState(String(groupId)),
+
     canSendImage: () => opts.account.canSendImage(),
     canSendRecord: () => opts.account.canSendRecord(),
 
@@ -1278,7 +1798,7 @@ export function createContext(opts: {
 
     // 消息操作
     sendGroupMsg: (groupId: string, message: string | unknown[]) =>
-      opts.account.sendGroupMsg(groupId, message),
+      opts.dispatcher.sendGroupSegments(String(groupId), message),
     sendMsg: (userId: string, message: string | unknown[]) =>
       opts.account.sendMsg(userId, message),
     deleteMsg: (messageId: string | number) => opts.account.deleteMsg(messageId),
@@ -1346,14 +1866,7 @@ export function createContext(opts: {
       fileName: string,
       keyboard?: Keyboard
     ): Promise<SendAck> => {
-      const r = await opts.sender.sendGroupMediaLocal(
-        String(groupId),
-        data,
-        fileName,
-        1,
-        undefined,
-        keyboard
-      );
+      const r = await opts.dispatcher.sendGroupImage(String(groupId), data, fileName, keyboard);
       if (!r.ok) {
         log.send.error(`群 ${groupId} 发图失败`, { error: r.error });
       }
@@ -1380,6 +1893,12 @@ export function createContext(opts: {
         return { ok: false, error: '这张上下文没有接插件注册表' };
       }
       return opts.registry.set(String(id), patch ?? {});
+    },
+    setPluginEnabled: async (id: string, enabled: boolean) => {
+      if (!opts.registry) {
+        return { ok: false, error: '这张上下文没有接插件注册表' };
+      }
+      return opts.registry.setEnabled(String(id), Boolean(enabled));
     },
     getBotState,
     listJoinRequests,

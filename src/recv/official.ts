@@ -151,10 +151,14 @@ export function parseJoinRequest(d: unknown): UnifiedRequest | undefined {
   };
 }
 
-export function parseInteraction(d: unknown): UnifiedInteraction | undefined {
+export function parseInteraction(d: unknown, eventId?: string): UnifiedInteraction | undefined {
   if (!d || typeof d !== 'object') return undefined;
   const e = d as Record<string, any>;
-  const id = e.id !== undefined ? String(e.id) : '';
+  // event_id 要用**推送事件顶层**的 `id`。回执接口只认这一层：
+  // 之前取的是事件体 `d.id`，按钮回调里那个值平台不认，回执直接 40034025
+  // 「event_id 只能来自 INTERACTION_CREATE / GROUP_ADD_ROBOT / GROUP_MSG_RECEIVE」。
+  // 没有顶层 id 时（例如测试直接构造 d）才退回事件体里的 id。
+  const id = eventId ? String(eventId) : e.id !== undefined ? String(e.id) : '';
   if (!id) return undefined;
 
   const type = typeof e.type === 'number' ? e.type : Number(e.type ?? 0);
@@ -205,9 +209,13 @@ export class OfficialReceiver {
   private readonly opts: OfficialRecvOptions;
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private firstHeartbeatTimer: NodeJS.Timeout | null = null;
   private retry = 0;
   private retryTimer: NodeJS.Timeout | null = null;
   private closedByUser = false;
+  /** connect/close 都推进代次，旧请求与旧 socket 只可操作自己的连接。 */
+  private generation = 0;
+  private authenticated = false;
 
   private sessionId: string | null = null;
   private lastSeq: number | null = null;
@@ -218,20 +226,62 @@ export class OfficialReceiver {
   /** 握手守卫定时器。OP 10 与 READY/RESUMED 之间生效。 */
   private handshakeTimer: NodeJS.Timeout | null = null;
 
+  /**
+   * 最近见过的消息 ID → 收到时间。
+   *
+   * 平台对同一个 intent 组合会把同一条群消息推两遍（日志里同一句正文
+   * 相隔 1～50 毫秒出现两次，事件体完全一样）。不去重的话，上层会当成
+   * 两条消息各处理一次：违禁词处罚两遍、回执两条。
+   * 按消息 ID 拦一道最省事——比按正文判重准，不会误杀「同一个人真的连发」。
+   */
+  private recentMsgIds = new Map<string, number>();
+
+  /** 记住一条消息 ID，返回 true 表示这个 ID 之前已经见过（重复投递）。 */
+  private isRepeatedMessage(id: string): boolean {
+    const now = Date.now();
+    if (this.recentMsgIds.size > 400) {
+      for (const [k, at] of this.recentMsgIds) {
+        if (now - at > 60_000) this.recentMsgIds.delete(k);
+      }
+      while (this.recentMsgIds.size > 400) {
+        const oldest = this.recentMsgIds.keys().next().value;
+        if (oldest === undefined) break;
+        this.recentMsgIds.delete(oldest);
+      }
+    }
+    const seen = this.recentMsgIds.has(id);
+    this.recentMsgIds.set(id, now);
+    return seen;
+  }
+
   constructor(opts: OfficialRecvOptions) {
     this.opts = opts;
   }
 
   async connect(): Promise<void> {
+    const generation = ++this.generation;
     this.closedByUser = false;
+    this.authenticated = false;
+    this.stopHeartbeat();
+    this.clearHandshakeGuard();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const previous = this.ws;
+    this.ws = null;
+    previous?.close();
 
     // 1) 问网关地址
     let gateway: string;
     try {
-      gateway = await this.fetchGateway();
+      const fetched = await this.fetchGateway(generation);
+      if (fetched === null || !this.isCurrent(generation)) return;
+      gateway = fetched;
     } catch (e) {
+      if (!this.isCurrent(generation)) return;
       log.official.error(`获取网关失败`, { error: (e as Error).message });
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
       return;
     }
 
@@ -240,42 +290,53 @@ export class OfficialReceiver {
     this.ws = ws;
 
     ws.addEventListener('open', () => {
+      if (!this.isCurrent(generation, ws)) return;
       log.official.debug('WS 已建立，等待 OP 10');
       this.opts.onStatus?.('open');
       // 从这里开始计时：HELLO 与 READY 两段都受它保护
-      this.startHandshakeGuard();
+      if (this.isCurrent(generation, ws)) this.startHandshakeGuard(generation, ws);
     });
 
     ws.addEventListener('message', (ev: MessageEvent) => {
+      if (!this.isCurrent(generation, ws)) return;
       // handleFrame 是同步的，但它内部会发起 async 的握手请求。
       // 这里兜一层：任何同步异常都不能从事件监听器里逃逸成未捕获异常。
       try {
-        this.handleFrame(String(ev.data));
+        this.handleFrame(String(ev.data), generation, ws);
       } catch (e) {
         log.official.error('处理帧时抛出异常', { error: (e as Error).message });
       }
     });
 
     ws.addEventListener('close', (ev: CloseEvent) => {
-      if (this.closedByUser) return;
+      if (!this.isCurrent(generation, ws)) return;
+      this.ws = null;
+      this.authenticated = false;
       this.clearHandshakeGuard();
       this.stopHeartbeat();
       log.official.warn(`WS 断开 (code=${ev.code})`);
       this.opts.onStatus?.('close', `code=${ev.code}`);
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
     });
 
     ws.addEventListener('error', (ev: Event) => {
+      if (!this.isCurrent(generation, ws)) return;
       const m = (ev as unknown as { message?: string }).message ?? '';
       log.official.error('WS 错误', { detail: m });
       this.opts.onStatus?.('error', m);
     });
   }
 
-  private async fetchGateway(): Promise<string> {
+  private isCurrent(generation: number, ws?: WebSocket): boolean {
+    return !this.closedByUser && generation === this.generation && (ws === undefined || this.ws === ws);
+  }
+
+  private async fetchGateway(generation: number): Promise<string | null> {
     // 不重试：失败会立刻走 scheduleReconnect，重试只会拖长恢复时间。
+    const authorization = await this.opts.tokens.authHeader();
+    if (!this.isCurrent(generation)) return null;
     const res = await fetchWithTimeout(GATEWAY, {
-      headers: { Authorization: await this.opts.tokens.authHeader() },
+      headers: { Authorization: authorization },
       timeoutMs: 10_000,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -284,7 +345,7 @@ export class OfficialReceiver {
     return data.url;
   }
 
-  private handleFrame(raw: string): void {
+  private handleFrame(raw: string, generation: number, ws: WebSocket): void {
     let frame: { op: number; d?: unknown; s?: number; t?: string; id?: string };
     try {
       frame = JSON.parse(raw);
@@ -302,15 +363,15 @@ export class OfficialReceiver {
         this.heartbeatIntervalMs = interval;
         // 刚握手成功，先给一个完整的宽限窗口，别立刻判定假死
         this.lastAckAt = Date.now();
-        this.startHeartbeat(interval);
+        this.startHeartbeat(interval, generation, ws);
         // 这两个都是 async 且会打网络请求。掉线重连期间它们最容易被触发，
         // 一旦 reject 而不接住，Node 会当作未捕获异常直接结束进程。
         if (this.sessionId && this.lastSeq !== null) {
-          void this.sendResume().catch((e) =>
+          void this.sendResume(generation, ws).catch((e) =>
             log.official.error('RESUME 失败', { error: (e as Error).message })
           );
         } else {
-          void this.sendIdentify().catch((e) =>
+          void this.sendIdentify(generation, ws).catch((e) =>
             log.official.error('IDENTIFY 失败', { error: (e as Error).message })
           );
         }
@@ -341,7 +402,7 @@ export class OfficialReceiver {
         break;
 
       case OP.DISPATCH:
-        this.handleDispatch(frame.t ?? '', frame.d);
+        this.handleDispatch(frame.t ?? '', frame.d, frame.id);
         break;
 
       default:
@@ -349,8 +410,9 @@ export class OfficialReceiver {
     }
   }
 
-  private async sendIdentify(): Promise<void> {
+  private async sendIdentify(generation: number, ws: WebSocket): Promise<void> {
     const token = await this.opts.tokens.get();
+    if (!this.isCurrent(generation, ws) || ws.readyState !== WebSocket.OPEN) return;
     const payload = {
       op: OP.IDENTIFY,
       d: {
@@ -361,35 +423,46 @@ export class OfficialReceiver {
       },
     };
     log.official.info(`发送 Identify, intents=${this.opts.intents}`);
-    this.ws?.send(JSON.stringify(payload));
+    ws.send(JSON.stringify(payload));
   }
 
-  private async sendResume(): Promise<void> {
+  private async sendResume(generation: number, ws: WebSocket): Promise<void> {
+    const sessionId = this.sessionId;
+    const seq = this.lastSeq;
     const token = await this.opts.tokens.get();
+    if (!this.isCurrent(generation, ws) || ws.readyState !== WebSocket.OPEN) return;
     const payload = {
       op: OP.RESUME,
       d: {
         token: `QQBot ${token}`,
-        session_id: this.sessionId,
-        seq: this.lastSeq,
+        session_id: sessionId,
+        seq,
       },
     };
     log.official.info(`发送 Resume, session=${this.sessionId}, seq=${this.lastSeq}`);
-    this.ws?.send(JSON.stringify(payload));
+    ws.send(JSON.stringify(payload));
   }
 
-  private startHeartbeat(intervalMs: number): void {
+  private startHeartbeat(intervalMs: number, generation: number, ws: WebSocket): void {
     this.stopHeartbeat();
     const tick = () => {
+      if (!this.isCurrent(generation, ws)) return;
       this.checkHeartbeatAlive();
-      this.sendHeartbeat();
+      if (this.isCurrent(generation, ws)) this.sendHeartbeat();
     };
     // 第一次稍微延迟，别和 Identify 挤在一起
-    setTimeout(tick, Math.min(2000, intervalMs / 2));
+    this.firstHeartbeatTimer = setTimeout(() => {
+      this.firstHeartbeatTimer = null;
+      tick();
+    }, Math.min(2000, intervalMs / 2));
     this.heartbeatTimer = setInterval(tick, intervalMs);
   }
 
   private stopHeartbeat(): void {
+    if (this.firstHeartbeatTimer) {
+      clearTimeout(this.firstHeartbeatTimer);
+      this.firstHeartbeatTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -429,21 +502,22 @@ export class OfficialReceiver {
    * 为什么要重复调 scheduleReconnect：close() 通常会触发 close 事件并重连，
    * 但半死的 socket 未必会触发事件，所以这里兜一手（和 checkHeartbeatAlive 同样处理）。
    */
-  private startHandshakeGuard(): void {
+  private startHandshakeGuard(generation: number, ws: WebSocket): void {
     this.clearHandshakeGuard();
     this.handshakeTimer = setTimeout(() => {
+      if (!this.isCurrent(generation, ws)) return;
       this.handshakeTimer = null;
-      if (this.closedByUser) return;
       log.official.warn(
         `握手 ${Math.round(HANDSHAKE_TIMEOUT_MS / 1000)} 秒未完成（未收到 READY/RESUMED），主动断开重连`
       );
       this.opts.onStatus?.('error', 'handshake timeout');
+      if (!this.isCurrent(generation, ws)) return;
       try {
-        this.ws?.close();
+        ws.close();
       } catch {
         /* 已经坏了，忽略 */
       }
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
     }, HANDSHAKE_TIMEOUT_MS);
     // 别让这个定时器把进程钉住：框架退出时不需要等它
     this.handshakeTimer.unref?.();
@@ -475,11 +549,12 @@ export class OfficialReceiver {
     this.scheduleReconnect();
   }
 
-  private handleDispatch(t: string, d: unknown): void {
+  private handleDispatch(t: string, d: unknown, eventId?: string): void {
     switch (t) {
       case 'READY': {
         const data = d as { session_id?: string; user?: { id?: string; username?: string } };
         this.sessionId = data.session_id ?? null;
+        this.authenticated = this.sessionId !== null;
         this.retry = 0;
         this.clearHandshakeGuard();
         log.official.info(`READY, bot=${data.user?.username}(${data.user?.id}), session=${this.sessionId}`);
@@ -488,6 +563,7 @@ export class OfficialReceiver {
       }
 
       case 'RESUMED':
+        this.authenticated = this.sessionId !== null;
         log.official.info('RESUMED，会话已恢复');
         this.clearHandshakeGuard();
         break;
@@ -505,7 +581,7 @@ export class OfficialReceiver {
         // 需要回执**。以前这里是「有 id 就交给上层回执」，等于给反馈、授权
         // 这些事件也发了 PUT——平台会当成无效请求。
         // 所以先解析出类型，再让上层按 needsAck 决定发不发。
-        const interaction = parseInteraction(d);
+        const interaction = parseInteraction(d, eventId);
         if (!interaction) {
           log.official.warn('INTERACTION_CREATE 结构不认识，按通知处理', d);
           this.opts.onNotice?.(t, d);
@@ -565,6 +641,12 @@ export class OfficialReceiver {
     const groupOpenid = d.group_openid ?? d.group_id;
     const isGroup = t.startsWith('GROUP_');
 
+    const rawMsgId = d.id ?? d.message?.id;
+    if (rawMsgId && this.isRepeatedMessage(String(rawMsgId))) {
+      log.official.debug(`同一条消息重复投递，已丢弃：${String(rawMsgId)}`);
+      return;
+    }
+
     if (!text.trim()) {
       // 不能静默 return：纯图片/表情/富媒体消息也会进来，静默丢掉的话
       // 排查时「消息没到」和「到了但不认识」看起来完全一样。
@@ -607,14 +689,15 @@ export class OfficialReceiver {
     this.opts.onMessage(msg);
   }
 
-  private scheduleReconnect(): void {
-    if (this.retryTimer) return;
+  private scheduleReconnect(generation = this.generation): void {
+    if (!this.isCurrent(generation) || this.retryTimer) return;
     const delay = Math.min(30000, 1000 * 2 ** Math.min(this.retry, 5));
     this.retry++;
     log.official.info(`${delay}ms 后重连（第 ${this.retry} 次）`);
     this.retryTimer = setTimeout(() => {
+      if (!this.isCurrent(generation)) return;
       this.retryTimer = null;
-      if (!this.closedByUser) {
+      if (this.isCurrent(generation)) {
         void this.connect().catch((e) =>
           log.official.error('重连失败', { error: (e as Error).message })
         );
@@ -624,17 +707,24 @@ export class OfficialReceiver {
 
   close(): void {
     this.closedByUser = true;
+    this.generation++;
+    this.authenticated = false;
+    this.sessionId = null;
+    this.lastSeq = null;
+    this.lastAckAt = 0;
+    this.retry = 0;
     this.stopHeartbeat();
     this.clearHandshakeGuard();
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
-    this.ws?.close();
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
   }
 
   get ready(): boolean {
-    return this.sessionId !== null && this.ws?.readyState === WebSocket.OPEN;
+    return this.authenticated && this.ws?.readyState === WebSocket.OPEN;
   }
 }

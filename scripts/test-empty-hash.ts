@@ -109,7 +109,7 @@ check('纯图片官方侧不产生映射（修复前这里会误配）', r2 === 
 
 check('映射表里没有凭空出现的群', table.all().length === 0, table.all().length);
 
-console.log('=== 五、正常文本仍然能配对（不误伤） ===');
+console.log('=== 五、正常文本不被误判为空指纹（不误伤） ===');
 
 const ok1 = table.feed(
   mkMsg({
@@ -120,7 +120,7 @@ const ok1 = table.feed(
     receivedAt: t0 + 10_000,
   })
 );
-check('第一侧只入队、不产生映射', ok1 === undefined, ok1);
+check('OneBot 侧不自动建映射', ok1 === undefined, ok1);
 
 const ok2 = table.feed(
   mkMsg({
@@ -131,9 +131,15 @@ const ok2 = table.feed(
     receivedAt: t0 + 10_400,
   })
 );
-check('两侧内容一致 → 配对成功', ok2 !== undefined, ok2);
-check('配到的群号正确', ok2?.group_id === '222222', ok2?.group_id);
-check('配到的 openid 正确', ok2?.group_openid === 'OPENID_222', ok2?.group_openid);
+check('官方侧也不自动建映射（同文不是群身份证据）', ok2 === undefined, ok2);
+check('映射表仍为空', table.all().length === 0, table.all().length);
+check('两条都进了队列（说明哈希非空，不是被当空指纹丢掉）', table.pendingStat().count === 2, table.pendingStat().count);
+
+// 建群映射只能靠人工确认
+const confirmed = table.confirmMapping({ group_id: '222222', group_openid: 'OPENID_222' });
+check('人工确认后映射才存在', confirmed.ok, confirmed.reason);
+check('配到的群号正确', table.byGroupId('222222')?.group_id === '222222', table.byGroupId('222222'));
+check('配到的 openid 正确', table.byGroupId('222222')?.group_openid === 'OPENID_222', table.byGroupId('222222'));
 check('映射表现在有 1 个', table.all().length === 1, table.all().length);
 
 console.log('=== 六、归一化本身的边界 ===');

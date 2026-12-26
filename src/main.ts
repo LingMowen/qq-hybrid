@@ -5,43 +5,43 @@
  *   node --experimental-strip-types src/main.ts         常驻
  *   node --experimental-strip-types src/main.ts status  只看状态
  *
- * 先做的事只有一件：让映射自己长出来。
- * 群里说一句话，两路都能看到，映射就建立了。
+ * 显式签发的 nonce 探针只生成待确认群候选；群映射需运维显式调用 confirmMapping，
+ * 用户映射通过 upsertUser 显式维护。
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig, validateConfig } from './core/config.ts';
 import { closeLog, initLog, log } from './core/log.ts';
-import { HybridCore } from './core/index.ts';
+
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
 process.chdir(root);
 
-/** 极简 .env 读取，避免再引一个依赖。 */
-function loadDotEnv(): void {
-  const f = resolve(root, '.env');
-  if (!existsSync(f)) return;
-  for (const line of readFileSync(f, 'utf8').split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    const i = t.indexOf('=');
-    if (i <= 0) continue;
-    const k = t.slice(0, i).trim();
-    const v = t.slice(i + 1).trim().replace(/^["']|["']$/g, '');
-    if (process.env[k] === undefined) process.env[k] = v;
-  }
-}
-
 async function main(): Promise<void> {
-  loadDotEnv();
-
   const mode = process.argv[2] ?? 'run';
 
   const cfg = loadConfig();
+
+  if (mode === 'status') {
+    let groups = 0;
+    let mappingReadable = false;
+    try {
+      const stored = JSON.parse(readFileSync(resolve(root, cfg.mapping.file), 'utf8'));
+      groups = stored.groups && typeof stored.groups === 'object' ? Object.keys(stored.groups).length : 0;
+      mappingReadable = true;
+    } catch { /* 静态状态不创建或修复数据文件。 */ }
+    console.log(JSON.stringify({
+      mode: 'static', realtime: false,
+      note: '静态本地状态，非实时；未连接通道、未初始化插件，不代表服务在线。',
+      configValid: validateConfig(cfg).length === 0,
+      mapping: { readable: mappingReadable, groups },
+    }, null, 2));
+    return;
+  }
 
   // 日志先按配置立起来，后面所有 log.* 才会遵守 level、才会进文件。
   // 放在 validateConfig 之前：配置不全时报错本身也要落在日志里。
@@ -75,17 +75,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  const { HybridCore } = await import('./core/index.ts');
   const core = new HybridCore(cfg);
-
-  if (mode === 'status') {
-    await core.start();
-    // 等两路握手完成
-    await sleep(6000);
-    console.log(JSON.stringify(core.status(), null, 2));
-    await core.stop();
-    closeLog();
-    process.exit(0);
-  }
 
   // 业务钩子：先只做观测，不做转发。
   core.onMessage_((msg) => {
@@ -119,11 +110,7 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
-  log.core.info('已启动。在群里说一句话，两路都看到就会自动建立映射。');
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  log.core.info('已启动。显式签发的 nonce 探针只生成待确认群候选；群映射需运维显式调用 confirmMapping，用户映射通过 upsertUser 显式维护。');
 }
 
 main().catch((e) => {

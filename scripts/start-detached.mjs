@@ -8,12 +8,36 @@
  *    否则父 shell 会一直等着这个管道不返回
  */
 import { spawn } from 'node:child_process';
-import { openSync } from 'node:fs';
+import { openSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const logFile = resolve(root, 'logs/hybrid.log');
+
+// 一个进程只能有一个实例在收消息。之前每跑一次这个脚本就新起一个，
+// 三个实例同时连着 3001，同一条群消息被处理三次 —— 所以启动前先看 pid 文件。
+const pidFile = resolve(root, 'data/hybrid.pid');
+function alive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+let prev = null;
+try {
+  prev = Number(readFileSync(pidFile, 'utf8').trim());
+} catch {
+  prev = null;
+}
+if (alive(prev) && !process.argv.includes('--force')) {
+  console.error(`已有实例在跑（PID ${prev}），本次不启动。确实要再加：--force`);
+  process.exit(1);
+}
+
 const out = openSync(logFile, 'a');
 
 const child = spawn(
@@ -22,6 +46,8 @@ const child = spawn(
   { detached: true, stdio: ['ignore', out, out], windowsHide: true, cwd: root }
 );
 
+mkdirSync(dirname(pidFile), { recursive: true });
+writeFileSync(pidFile, String(child.pid));
 child.unref();
 console.log(`已启动，PID ${child.pid}`);
 console.log(`日志 ${logFile}`);

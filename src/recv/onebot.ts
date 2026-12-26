@@ -198,6 +198,9 @@ export class OneBotReceiver {
   private ws: WebSocket | null = null;
   private readonly opts: OneBotRecvOptions;
   private closedByUser = false;
+  private generation = 0;
+  /** 主动停止/重启取消待重试 action；后台断线恢复仍允许等待中的 action 重试。 */
+  private actionGeneration = 0;
   private retry = 0;
   private retryTimer: NodeJS.Timeout | null = null;
   /**
@@ -244,7 +247,23 @@ export class OneBotReceiver {
   }
 
   connect(): void {
+    this.actionGeneration++;
+    this.openConnection();
+  }
+
+  private openConnection(): void {
+    const generation = ++this.generation;
     this.closedByUser = false;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const previous = this.ws;
+    this.ws = null;
+    previous?.close();
+    this.lastError = '';
+    this.lastHeartbeatAt = 0;
+    this.accountOnline = undefined;
     const url = this.buildUrl();
 
     // 用 Bearer 头更规范，避免 token 出现在 URL 里被日志记下来
@@ -263,6 +282,7 @@ export class OneBotReceiver {
     this.ws = ws;
 
     ws.addEventListener('open', () => {
+      if (!this.isCurrent(generation, ws)) return;
       // 先取旧值再清：retry 一旦归零，「曾经断过」这件事就再也查不到了
       const fails = this.retry;
       this.retry = 0;
@@ -276,6 +296,7 @@ export class OneBotReceiver {
     });
 
     ws.addEventListener('message', (ev: MessageEvent) => {
+      if (!this.isCurrent(generation, ws)) return;
       // 同 official：handle 是同步的，但里面会触发插件回调。
       // 插件抛错不该让整个接收器崩掉。
       try {
@@ -286,18 +307,24 @@ export class OneBotReceiver {
     });
 
     ws.addEventListener('close', (ev: CloseEvent) => {
-      if (this.closedByUser) return;
+      if (!this.isCurrent(generation, ws)) return;
+      this.ws = null;
       this.reportFailure(ev.code);
       this.opts.onStatus?.('close', `code=${ev.code}`);
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
     });
 
     ws.addEventListener('error', (ev: Event) => {
+      if (!this.isCurrent(generation, ws)) return;
       // 只存不报。error 与 close 是同一件事的两半，各报一次等于每轮失败输出两遍；
       // 真正的原因在这里（close 只给 code），所以留到 close 时统一说明。
       this.lastError = (ev as unknown as { message?: string }).message ?? '';
       this.opts.onStatus?.('error', this.lastError);
     });
+  }
+
+  private isCurrent(generation: number, ws?: WebSocket): boolean {
+    return !this.closedByUser && generation === this.generation && (ws === undefined || this.ws === ws);
   }
 
   /**
@@ -322,14 +349,15 @@ export class OneBotReceiver {
   }
 
   /** 指数退避，封顶 30 秒。宿主随时可能在重启，不能死等。 */
-  private scheduleReconnect(): void {
-    if (this.retryTimer) return;
+  private scheduleReconnect(generation = this.generation): void {
+    if (!this.isCurrent(generation) || this.retryTimer) return;
     const delay = Math.min(30000, 1000 * 2 ** Math.min(this.retry, 5));
     this.retry++;
     // 重连安排已由 reportFailure 一并说明，这里不再单独打一行
     this.retryTimer = setTimeout(() => {
+      if (!this.isCurrent(generation)) return;
       this.retryTimer = null;
-      if (!this.closedByUser) this.connect();
+      this.openConnection();
     }, delay);
   }
 
@@ -617,9 +645,13 @@ export class OneBotReceiver {
     timeoutMs = 10000,
     retry = { attempts: 3, delaysMs: [500, 1500] }
   ): Promise<{ ok: boolean; data?: T; error?: string }> {
+    const actionGeneration = this.actionGeneration;
     let lastError = '';
 
     for (let i = 0; i < Math.max(1, retry.attempts); i++) {
+      if (this.closedByUser || actionGeneration !== this.actionGeneration) {
+        return { ok: false, error: 'OneBot 连接已关闭或替换' };
+      }
       const ws = this.ws;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         lastError = 'OneBot 未连接';
@@ -742,12 +774,19 @@ export class OneBotReceiver {
 
   close(): void {
     this.closedByUser = true;
+    this.generation++;
+    this.actionGeneration++;
+    this.retry = 0;
+    this.lastError = '';
+    this.lastHeartbeatAt = 0;
+    this.accountOnline = undefined;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
-    this.ws?.close();
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
   }
 
   get connected(): boolean {

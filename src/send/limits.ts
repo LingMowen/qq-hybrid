@@ -28,6 +28,11 @@ export interface LimitVerdict {
   reason?: string;
 }
 
+/** 一次检查与预占在同一同步调用内完成；结算只能执行一次。 */
+export type SendReservation =
+  | { allowed: false; reason?: string }
+  | { allowed: true; commit: () => void; release: () => void };
+
 export interface SendLimiterOptions {
   /** 每群每天的发送上限（主动消息才计入）。 */
   perGroupDaily?: number;
@@ -103,6 +108,10 @@ export class SendLimiter {
   /** 每个群/用户一条窗口。 */
   private readonly perRelation = new Map<string, MinuteWindow>();
 
+  /** 在途消息持续占用额度，直到成功或失败；不随分钟窗口过期。 */
+  private pendingGlobal = 0;
+  private readonly pendingRelation = new Map<string, number>();
+
   /** 每群当天主动消息计数，键是 `群号|YYYY-MM-DD`。 */
   private readonly daily = new Map<string, number>();
 
@@ -125,7 +134,7 @@ export class SendLimiter {
     if (isPassive) return { allowed: true };
 
     const key = `${relation}|${this.today(now)}`;
-    const used = this.daily.get(key) ?? 0;
+    const used = (this.daily.get(key) ?? 0) + (this.pendingRelation.get(relation) ?? 0);
     if (used >= this.opts.perGroupDaily) {
       log.send.error(`群/用户 ${relation} 今日主动消息已达上限 ${this.opts.perGroupDaily}`, {
         hint: '平台硬限制，继续发会被拒绝。等次日重置。',
@@ -133,7 +142,7 @@ export class SendLimiter {
       return { allowed: false, reason: `今日主动消息已达 ${this.opts.perGroupDaily} 条上限` };
     }
 
-    if (this.global.peek(now) >= this.opts.globalPerMinute) {
+    if (this.global.peek(now) + this.pendingGlobal >= this.opts.globalPerMinute) {
       log.send.warn(`Bot 维度主动消息超过 ${this.opts.globalPerMinute}/分钟，这条暂缓`);
       return { allowed: false, reason: `Bot 每分钟主动消息超过 ${this.opts.globalPerMinute} 条` };
     }
@@ -143,7 +152,7 @@ export class SendLimiter {
       win = new MinuteWindow(this.opts.perRelationPerMinute);
       this.perRelation.set(relation, win);
     }
-    if (win.peek(now) >= this.opts.perRelationPerMinute) {
+    if (win.peek(now) + (this.pendingRelation.get(relation) ?? 0) >= this.opts.perRelationPerMinute) {
       log.send.warn(`${relation} 主动消息超过 ${this.opts.perRelationPerMinute}/分钟`);
       return { allowed: false, reason: `单关系每分钟超过 ${this.opts.perRelationPerMinute} 条` };
     }
@@ -151,7 +160,32 @@ export class SendLimiter {
     return { allowed: true };
   }
 
-  /** 发送成功后记账。失败就不要记，否则额度会被白白吃掉。 */
+  /**
+   * 同步检查并预占全局、关系、每日三个维度，网络调用无需持锁。
+   * 在途预占跨分钟/跨日仍算在当前可用量中，成功时转成完成时刻的记录。
+   * 因而慢请求不会挤出窗口后再次放行，也不会把次日实际发送记到前一天。
+   */
+  reserve(relation: string, isPassive: boolean): SendReservation {
+    const verdict = this.check(relation, isPassive);
+    if (!verdict.allowed) return { allowed: false, reason: verdict.reason };
+    if (isPassive) return { allowed: true, commit() {}, release() {} };
+
+    this.pendingGlobal++;
+    this.pendingRelation.set(relation, (this.pendingRelation.get(relation) ?? 0) + 1);
+    let settled = false;
+    const finish = (success: boolean): void => {
+      if (settled) return;
+      settled = true;
+      this.pendingGlobal--;
+      const left = (this.pendingRelation.get(relation) ?? 1) - 1;
+      if (left === 0) this.pendingRelation.delete(relation);
+      else this.pendingRelation.set(relation, left);
+      if (success) this.commit(relation, false);
+    };
+    return { allowed: true, commit: () => finish(true), release: () => finish(false) };
+  }
+
+  /** 发送成功后记账。旧的串行调用兼容入口；异步发送必须先 reserve。 */
   commit(relation: string, isPassive: boolean): void {
     if (isPassive) return;
     const now = Date.now();
@@ -224,26 +258,25 @@ export class SendLimiter {
    */
   remaining(relation: string): { global: number; perRelation: number; daily: number; effective: number } {
     const now = Date.now();
-    const global = Math.max(0, this.opts.globalPerMinute - this.global.peek(now));
+    const global = Math.max(0, this.opts.globalPerMinute - this.global.peek(now) - this.pendingGlobal);
     const row = this.perRelation.get(relation);
-    const usedRelation = row ? row.peek(now) : 0;
+    const usedRelation = (row ? row.peek(now) : 0) + (this.pendingRelation.get(relation) ?? 0);
     const perRelation = Math.max(0, this.opts.perRelationPerMinute - usedRelation);
-    const usedDaily = this.daily.get(`${relation}|${this.today(now)}`) ?? 0;
+    const usedDaily = (this.daily.get(`${relation}|${this.today(now)}`) ?? 0) + (this.pendingRelation.get(relation) ?? 0);
     const daily = Math.max(0, this.opts.perGroupDaily - usedDaily);
     return { global, perRelation, daily, effective: Math.min(global, perRelation, daily) };
   }
 
   snapshot(): { globalLastMinute: number; relations: number; dailyKeys: number } {
     return {
-      globalLastMinute: this.global.peek(),
+      globalLastMinute: this.global.peek() + this.pendingGlobal,
       relations: this.perRelation.size,
       dailyKeys: this.daily.size,
     };
   }
 
-  /** 本地日期，不用 UTC——日配额按北京时间零点重置才对。 */
+  /** 固定北京时间日界，不依赖运行机器的本地时区。 */
   private today(now: number): string {
-    const d = new Date(now);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return new Date(now + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
   }
 }

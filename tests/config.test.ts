@@ -13,7 +13,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfig, validateConfig, resetConfig } from '../src/core/config.ts';
+import { loadConfig as readConfig, validateConfig, resetConfig } from '../src/core/config.ts';
+
+const loadConfig = (file: string) => readConfig(file, null);
 
 const dir = mkdtempSync(join(tmpdir(), 'qqh-cfg-'));
 const cfgPath = (name: string) => join(dir, name);
@@ -37,6 +39,20 @@ function clean() {
 test.after(() => {
   clean();
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('独立入口首次加载时环境变量优先于 .env，.env 优先于 JSON', () => {
+  clean();
+  try {
+    const file = cfgPath('standalone.json');
+    const env = cfgPath('standalone.env');
+    writeFileSync(file, JSON.stringify({ onebot: { selfId: '100' }, official: { appId: 'file' } }));
+    writeFileSync(env, 'QQH_ONEBOT_SELF_ID="200"\r\nQQH_OFFICIAL_APP_ID=env-file\r\n');
+    process.env.QQH_OFFICIAL_APP_ID = 'process';
+    const cfg = readConfig(file, env);
+    assert.equal(cfg.onebot.selfId, '200');
+    assert.equal(cfg.official.appId, 'process');
+  } finally { clean(); }
 });
 
 test('配置文件不存在时用默认值', () => {
@@ -176,5 +192,94 @@ test('validateConfig 不检查 selfId（可选）', () => {
     log: { level: 'info' as const },
   };
   // selfId 空着能跑（只是 isSelf 判断会退化成看 ev.self_id），不该拦住启动
+  assert.deepEqual(validateConfig(cfg as never), []);
+});
+
+// ──────────── M08：无效配置必须在启动前被拦住 ────────────
+//
+// 这几项错了不会让进程崩：它会正常启动，然后配对/订阅/节流静默失效，
+// 日志里只有「待配对 0 条」。所以校验必须落到字段级。
+
+function fullCfg(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    onebot: { url: 'ws://x/', token: 't', selfId: '1' },
+    official: { appId: 'a', clientSecret: 's', intents: 1, sandbox: false },
+    mapping: { file: 'data/x.json', pairWindowMs: 5000, queueSize: 200 },
+    plugin: { dir: 'plugins', config: {} },
+    admin: { qqs: [], openids: [] },
+    fallback: { enabled: true, threshold: 1 },
+    send: { groupPerMinute: 5, dedupeSeconds: 60 },
+    log: { level: 'info' as const },
+    ...over,
+  };
+}
+
+test('M08 完整配置不报错', () => {
+  assert.deepEqual(validateConfig(fullCfg() as never), []);
+});
+
+test('M08 结构损坏时按配置段报错，禁止在环境覆盖阶段抛 TypeError', () => {
+  clean();
+  try {
+    for (const field of ['onebot', 'official', 'plugin', 'mapping', 'log', 'admin', 'fallback', 'send']) {
+      assert.ok(validateConfig(fullCfg({ [field]: null }) as never).some(error => error.includes(field)));
+    }
+    const file = cfgPath('broken-section.json');
+    writeFileSync(file, '{"official":null}');
+    process.env.QQH_OFFICIAL_APP_ID = 'app';
+    assert.throws(() => loadConfig(file), /official/);
+  } finally { clean(); }
+});
+
+test('M08 intents=NaN 必须报错', () => {
+  const cfg = fullCfg({ official: { appId: 'a', clientSecret: 's', intents: Number.NaN, sandbox: false } });
+  assert.ok(validateConfig(cfg as never).some((m) => m.includes('official.intents')), '要指出 official.intents');
+});
+
+test('M08 intents 为负数或非整数必须报错', () => {
+  for (const bad of [-1, 1.5]) {
+    const cfg = fullCfg({ official: { appId: 'a', clientSecret: 's', intents: bad, sandbox: false } });
+    assert.ok(validateConfig(cfg as never).some((m) => m.includes('official.intents')), `intents=${bad} 应被拒绝`);
+  }
+});
+
+test('M08 queueSize / pairWindowMs 为 0 必须报错（否则永不配对）', () => {
+  const zero = fullCfg({ mapping: { file: 'x.json', pairWindowMs: 0, queueSize: 0 } });
+  const msgs = validateConfig(zero as never);
+  assert.ok(msgs.some((m) => m.includes('mapping.queueSize')), 'queueSize=0 会让队列恒空');
+  assert.ok(msgs.some((m) => m.includes('mapping.pairWindowMs')), 'pairWindowMs=0 会让候选全部超窗');
+});
+
+test('M08 数值字段必须是整数并在合理范围内', () => {
+  const bad = fullCfg({
+    mapping: { file: 'x.json', pairWindowMs: 1.5, queueSize: -3 },
+  });
+  const msgs = validateConfig(bad as never);
+  assert.ok(msgs.some((m) => m.includes('mapping.queueSize')));
+  assert.ok(msgs.some((m) => m.includes('mapping.pairWindowMs')));
+});
+
+test('M08 结构错了要报字段级错误，不能抛异常', () => {
+  const cfg = fullCfg({
+    admin: { qqs: 'not-an-array', openids: [] },
+    log: { level: 'verbose' },
+  });
+  const msgs = validateConfig(cfg as never);
+  assert.ok(msgs.some((m) => m.includes('admin.qqs')), `admin.qqs 应被指出，实际：${msgs.join(' | ')}`);
+  assert.ok(msgs.some((m) => m.includes('log.level')), `log.level 应被指出，实际：${msgs.join(' | ')}`);
+});
+
+test('M08 mapping.file 必须是字符串', () => {
+  const cfg = fullCfg({ mapping: { file: 42, pairWindowMs: 5000, queueSize: 200 } });
+  assert.ok(validateConfig(cfg as never).some((m) => m.includes('mapping.file')));
+});
+
+test('M08 缺省的可选段不报错（兼容旧 config.json）', () => {
+  const cfg = {
+    onebot: { url: 'ws://x/', token: 't', selfId: '1' },
+    official: { appId: 'a', clientSecret: 's', intents: 1, sandbox: false },
+    mapping: { file: 'data/x.json', pairWindowMs: 5000, queueSize: 200 },
+    log: { level: 'info' as const },
+  };
   assert.deepEqual(validateConfig(cfg as never), []);
 });

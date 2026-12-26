@@ -125,11 +125,15 @@ Write-Host "   运行身份：$userId"
 Write-Step '组装计划任务定义'
 
 $nodeArgs = '--experimental-strip-types --no-warnings src/main.ts'
-Write-Host "   动作命令：`"$NodeExe`" $nodeArgs"
+Write-Host "   动作命令：cmd.exe /c `"`"$NodeExe`" $nodeArgs`""
 Write-Host "   工作目录：$ProjectRoot"
 Write-Host '   触发器：开机（AtStartup）+ 登录（AtLogOn）'
 
-$action = New-ScheduledTaskAction -Execute $NodeExe -Argument $nodeArgs -WorkingDirectory $ProjectRoot
+# 直接用 node.exe 当动作会被计划任务以 0x80070005（拒绝访问）拒掉：
+# 实测 2026-12-13，同一身份下 `cmd /c node -v` 能跑、`node -v` 直接被拒，
+# 而 node.exe 的 ACL 对 Users/Authenticated Users 都是 ReadAndExecute。
+# 包一层 cmd.exe 就稳定能起，所以这里不把 node 直接交给任务调度器。
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"`"$NodeExe`" $nodeArgs`"" -WorkingDirectory $ProjectRoot
 
 $triggers = @(
     (New-ScheduledTaskTrigger -AtStartup),
@@ -179,6 +183,35 @@ if (-not $preview) {
         -Description 'qq-hybrid：OneBot 收 / 官方机器人发的双路桥接，开机常驻' `
         -Force | Out-Null
     Write-Ok '注册完成'
+}
+
+# ── 3.5 启动前清掉孤儿进程 ────────────────────────────────────
+# 计划任务的 /End 只结束 cmd 包装，真正的 node 子进程会留下来变成孤儿。
+# 多实例的后果不是「多占内存」，而是群里每条消息被处理两遍、同一张卡片发两道，
+# 日志里还会看到同一条消息重复三行——排查时很容易被当成业务 bug。
+Write-Step '清理旧实例'
+
+$stale = @(
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'main\.ts' }
+)
+Show-Plan ("Stop-Process -Id " + (($stale | ForEach-Object { $_.ProcessId }) -join ',') + ' -Force')
+if (-not $preview) {
+    foreach ($p in $stale) {
+        try {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warn "结束进程 $($p.ProcessId) 失败：$_"
+        }
+    }
+    if ($stale.Count -gt 0) {
+        Start-Sleep -Seconds 2
+        Write-Ok "已结束 $($stale.Count) 个旧实例"
+    }
+    else {
+        Write-Ok '没有旧实例'
+    }
 }
 
 # ── 4. 立刻启动（可选） ────────────────────────────────────────

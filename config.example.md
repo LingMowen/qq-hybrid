@@ -22,6 +22,7 @@
 | `onebot.url` | string | `ws://127.0.0.1:3001/` | `QQH_ONEBOT_URL` | **是** | SnowLuma 的 WS **服务端**地址。本项目作为客户端连过去，属于并行旁听，不改 SnowLuma 任何配置 |
 | `onebot.token` | string | `""` | `QQH_ONEBOT_TOKEN` | **是** | WS 鉴权 token。必须等于 SnowLuma `config/onebot_3444282004.json` 里 `networks.wsServers[0].accessToken`。客户端同时用 `?access_token=` 和 `Authorization: Bearer` 两种方式带上 |
 | `onebot.selfId` | string | `""` | `QQH_ONEBOT_SELF_ID` | 否 | 接收腿机器人自己的 QQ 号（当前是 `3444282004`）。用来给消息标 `isSelf`。注意：**自己发的消息不会被丢弃**，它是双路配对的证据，防自激由上层按 `isSelf` 处理 |
+| `onebot.allowSend` | boolean | `false` | 无 | 否 | 是否允许这个真实 QQ 号**发聊天消息**。默认关：私聊发送、群聊纯文本与纯 `text` 段、以及官方失败后的自动回退都会被挡下，错误前缀是 `QQ 号聊天发送已关闭`。**含 `at` 段的消息段照常放行**（`@全体`、入群欢迎 `@` 新人），撤回、禁言、踢人、入群审核、群资料与成员查询也不受影响。理由见 [决策](docs/project/decisions.md) |
 
 ## official —— 发送腿（官方机器人）
 
@@ -39,6 +40,13 @@
 | `mapping.file` | string | `data/group-links.json` | 无 | 否 | 映射表落盘位置，相对项目根。启动时读入内存，改动要重启进程才生效 |
 | `mapping.pairWindowMs` | number | `5000` | 无 | 否 | 双路自动配对的时间窗（毫秒）。两条腿各自收到「内容归一化后相同」的消息，且时间差在这个窗口内，才认定为同一个群。窗口越大越容易配上，也越容易把不同群同时说的同一句话错配 |
 | `mapping.queueSize` | number | `200` | 无 | 否 | 等待配对的候选队列长度。太小会在消息密集时过早丢弃候选 |
+
+## fallback —— 官方失败时的自动回退
+
+| 键 | 类型 | 默认值 | 环境变量 | 必填 | 作用 |
+|---|---|---|---|---|---|
+| `fallback.enabled` | boolean | `false` | 无 | 否 | 官方腿发不出去时，是否自动改用真实 QQ 号发送。**默认关**：回退等于顶着用户自己的号在群里发言，没有机器人标识。开着它必须同时把 `onebot.allowSend` 设为 `true`，否则回退这一步照样发不出去 |
+| `fallback.threshold` | number | `1` | 无 | 否 | 剩余有效额度**不高于**这个数就提前回退，不必再撞一次频控。`0` = 撞到频控才回退，`1` = 至少留一条余量 |
 
 ## plugin —— 插件
 
@@ -83,7 +91,8 @@
 {
   "onebot": {
     "url": "ws://127.0.0.1:3001/",
-    "selfId": "3444282004"
+    "selfId": "3444282004",
+    "allowSend": false
   },
   "official": {
     "appId": "你的AppID",
@@ -93,6 +102,10 @@
   "mapping": {
     "file": "data/group-links.json",
     "pairWindowMs": 5000
+  },
+  "fallback": {
+    "enabled": false,
+    "threshold": 1
   },
   "plugin": {
     "dir": "plugins",

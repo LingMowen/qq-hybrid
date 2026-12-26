@@ -32,7 +32,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { log } from '../core/log.ts';
 
 /**
@@ -89,8 +89,28 @@ let queue: Promise<unknown> = Promise.resolve();
 
 /** Windows 绝对路径 → `file:///` URL。 */
 function toFileUrl(abs: string): string {
-  const posix = abs.replace(/\\/g, '/');
-  return 'file:///' + posix.replace(/^\/+/, '');
+  return pathToFileURL(abs).href;
+}
+
+/** 每个异步阶段共享截止信号，连响应正文和稳定等待也包含在预算内。 */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((done, fail) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => { cleanup(); fail(signal.reason); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(value => { cleanup(); done(value); }, error => { cleanup(); fail(error); });
+    if (signal.aborted) onAbort();
+  });
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((done, fail) => {
+    const cleanup = () => { clearTimeout(timer); signal.removeEventListener('abort', onAbort); };
+    const onAbort = () => { cleanup(); fail(signal.reason); };
+    const timer = setTimeout(() => { cleanup(); done(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
 }
 
 /**
@@ -117,16 +137,17 @@ interface CdpTarget {
 }
 
 /** 试探一个可用端口：从 base 往后找第一个连不上的。 */
-async function pickPort(base = 9333, tries = 30): Promise<number> {
+async function pickPort(signal: AbortSignal, base = 9333, tries = 30): Promise<number> {
   for (let i = 0; i < tries; i++) {
     const port = base + i;
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/json/version`, {
-        signal: AbortSignal.timeout(300),
-      });
+      const r = await abortable(fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(300)]),
+      }), signal);
       // 有响应说明端口已被别的调试实例占用，换下一个
       if (r.ok) continue;
     } catch {
+      signal.throwIfAborted();
       return port; // 连不上 = 空闲
     }
   }
@@ -134,22 +155,23 @@ async function pickPort(base = 9333, tries = 30): Promise<number> {
 }
 
 /** 等调试接口就绪，拿到页面 target 的 ws 地址。 */
-async function waitForTarget(port: number, timeoutMs: number): Promise<CdpTarget | undefined> {
+async function waitForTarget(port: number, timeoutMs: number, pageUrl: string, signal: AbortSignal): Promise<CdpTarget | undefined> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/json/list`, {
-        signal: AbortSignal.timeout(500),
-      });
+      const r = await abortable(fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(500)]),
+      }), signal);
       if (r.ok) {
-        const list = (await r.json()) as CdpTarget[];
-        const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+        const list = (await abortable(r.json(), signal)) as CdpTarget[];
+        const page = list.find((t) => t.type === 'page' && t.url === pageUrl && t.webSocketDebuggerUrl);
         if (page) return page;
       }
     } catch {
+      signal.throwIfAborted();
       /* 还没起好，继续等 */
     }
-    await new Promise((r) => setTimeout(r, 120));
+    await delay(Math.min(120, Math.max(0, deadline - Date.now())), signal);
   }
   return undefined;
 }
@@ -160,12 +182,18 @@ function cdpCall(
   id: number,
   method: string,
   params: Record<string, unknown> = {},
-  timeoutMs = 20_000
+  timeoutMs = 20_000,
+  signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
   return new Promise((done, fail) => {
-    const timer = setTimeout(() => {
+    const cleanup = () => {
+      clearTimeout(timer);
       ws.removeEventListener('message', onMsg);
-      fail(new Error(`CDP ${method} 超时`));
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => { cleanup(); fail(signal?.reason); };
+    const timer = setTimeout(() => {
+      cleanup(); fail(new Error(`CDP ${method} 超时`));
     }, timeoutMs);
 
     const onMsg = (ev: MessageEvent) => {
@@ -176,14 +204,17 @@ function cdpCall(
         return;
       }
       if (msg.id !== id) return;
-      clearTimeout(timer);
-      ws.removeEventListener('message', onMsg);
+      cleanup();
       if (msg.error) fail(new Error(`CDP ${method} 失败：${msg.error.message ?? '未知'}`));
       else done((msg.result ?? {}) as Record<string, unknown>);
     };
 
     ws.addEventListener('message', onMsg);
-    ws.send(JSON.stringify({ id, method, params }));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) { onAbort(); return; }
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (e) { cleanup(); fail(e); }
   });
 }
 
@@ -192,48 +223,52 @@ async function doRender(
   outFile: string,
   opts: RenderOptions
 ): Promise<Buffer | undefined> {
-  const exe = findBrowser();
-  if (!exe) return undefined;
-
   const width = opts.width ?? 720;
   const scale = opts.scale ?? 2;
   const timeoutMs = opts.timeoutMs ?? 45_000;
   const settleMs = opts.settleMs ?? 600;
 
-  const pngPath = resolve(PROJECT_ROOT, outFile);
-  const workDir = join(PROJECT_ROOT, 'tmp', 'render');
-  mkdirSync(workDir, { recursive: true });
-
-  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const htmlPath = join(workDir, `${stamp}.html`);
-  writeFileSync(htmlPath, html, 'utf8');
-
-  const port = await pickPort();
-  const args = [
-    '--headless',
-    '--disable-gpu',
-    '--hide-scrollbars',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--disable-sync',
-    // 固定 profile：不指定时 Chrome 可能把命令转给用户已运行的实例，然后不截图
-    `--user-data-dir=${join(workDir, 'profile')}`,
-    // 视口高度给个小值：整页截图不受它影响，但太大会让一些布局判断走错
-    `--window-size=${width},900`,
-    `--force-device-scale-factor=${scale}`,
-    `--remote-debugging-port=${port}`,
-    toFileUrl(htmlPath),
-  ];
-
+  let htmlPath: string | undefined;
   let child: ChildProcess | undefined;
   let ws: WebSocket | undefined;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(new Error('渲染总超时')), timeoutMs);
+  const onChildError = (error: Error) => controller.abort(error);
 
   try {
+    const exe = findBrowser();
+    if (!exe) return undefined;
+    const pngPath = resolve(PROJECT_ROOT, outFile);
+    const workDir = join(PROJECT_ROOT, 'tmp', 'render');
+    mkdirSync(workDir, { recursive: true });
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    htmlPath = join(workDir, `${stamp}.html`);
+    writeFileSync(htmlPath, html, 'utf8');
+    const pageUrl = toFileUrl(htmlPath);
+    const port = await pickPort(signal);
+    signal.throwIfAborted();
+    const args = [
+      '--headless',
+      '--disable-gpu',
+      '--hide-scrollbars',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--disable-sync',
+      // 固定 profile：不指定时 Chrome 可能把命令转给用户已运行的实例，然后不截图
+      `--user-data-dir=${join(workDir, 'profile')}`,
+      // 视口高度给个小值：整页截图不受它影响，但太大会让一些布局判断走错
+      `--window-size=${width},900`,
+      `--force-device-scale-factor=${scale}`,
+      `--remote-debugging-port=${port}`,
+      pageUrl,
+    ];
     child = spawn(exe, args, { windowsHide: true, stdio: 'ignore' });
+    child.on('error', onChildError);
 
-    const target = await waitForTarget(port, Math.min(timeoutMs, 25_000));
+    const target = await waitForTarget(port, Math.min(timeoutMs, 25_000), pageUrl, signal);
     if (!target?.webSocketDebuggerUrl) {
       log.render.error('浏览器调试接口没起来，无法整页截图');
       return undefined;
@@ -241,26 +276,33 @@ async function doRender(
 
     ws = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise<void>((done, fail) => {
-      const t = setTimeout(() => fail(new Error('连接 CDP 超时')), 8000);
-      ws!.addEventListener('open', () => {
+      const socket = ws!;
+      const cleanup = () => {
         clearTimeout(t);
-        done();
-      });
-      ws!.addEventListener('error', () => {
-        clearTimeout(t);
-        fail(new Error('连接 CDP 失败'));
-      });
+        socket.removeEventListener('open', onOpen);
+        socket.removeEventListener('error', onError);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onOpen = () => { cleanup(); done(); };
+      const onError = () => { cleanup(); fail(new Error('连接 CDP 失败')); };
+      const onAbort = () => { cleanup(); fail(signal.reason); };
+      const t = setTimeout(() => { cleanup(); fail(new Error('连接 CDP 超时')); }, 8000);
+      socket.addEventListener('open', onOpen);
+      socket.addEventListener('error', onError);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
     });
 
     // 页面可能在 target 出现时还没排完版，等一下再截
-    await new Promise((r) => setTimeout(r, settleMs));
+    await delay(settleMs, signal);
 
     // captureBeyondViewport 是「整页长图」的关键：不加它只截视口
     const result = await cdpCall(ws, 1, 'Page.captureScreenshot', {
       format: 'png',
       captureBeyondViewport: true,
       fromSurface: true,
-    }, timeoutMs);
+    }, timeoutMs, signal);
+    signal.throwIfAborted();
 
     const data = result.data;
     if (typeof data !== 'string' || !data) {
@@ -284,6 +326,7 @@ async function doRender(
     log.render.error('渲染失败', { error: (e as Error)?.message ?? String(e) });
     return undefined;
   } finally {
+    clearTimeout(timer);
     try {
       ws?.close();
     } catch {
@@ -296,7 +339,7 @@ async function doRender(
     }
     // 临时 HTML 用完就删；渲染 profile 留着，下次省一次初始化
     try {
-      rmSync(htmlPath, { force: true });
+      if (htmlPath) rmSync(htmlPath, { force: true });
     } catch {
       /* 删不掉不影响结果 */
     }

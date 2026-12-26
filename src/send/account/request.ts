@@ -80,17 +80,8 @@ export class RequestApi extends AccountBase {
     return { ok: r.ok, error: r.error };
   }
 
-  /**
-   * 禁言。durationSec 传 0 表示解除禁言。
-   * 不传 userId 则禁言全群。
-   */
-
-
-  /**
-   * 禁言。durationSec 传 0 表示解除禁言。
-   * 不传 userId 则禁言全群。
-   */
-  async banMember(groupId: string, userId: string | undefined, durationSec: number): Promise<ApproveResult> {
+  /** 仅处理逐人禁言。全群开关由账号门面转给 setGroupWholeBan。 */
+  async banMember(groupId: string, userId: string, durationSec: number): Promise<ApproveResult> {
     const gid = Number(groupId);
     if (!Number.isFinite(gid)) return { ok: false, error: `群号非法：${groupId}` };
 
@@ -101,31 +92,19 @@ export class RequestApi extends AccountBase {
       return { ok: false, error: `禁言时长非法：${durationSec}` };
     }
 
-    const params: Record<string, unknown> = {
+    const uid = Number(userId);
+    if (!Number.isSafeInteger(uid) || uid <= 0) {
+      return { ok: false, error: `QQ 号非法：${userId}` };
+    }
+    const params = {
       group_id: gid,
+      user_id: uid,
       duration: Math.max(0, Math.floor(dur)),
     };
 
-    // 这里是全项目最危险的一处类型漏洞：
-    //   if (userId) params.user_id = Number(userId)
-    // `if (userId)` 判的是**字符串真值**，所以 'abc' 会通过；而
-    // Number('abc') === NaN，JSON.stringify({user_id: NaN}) === '{"user_id":null}'。
-    // OneBot 约定「不传 user_id」= 全群禁言，多数实现对 null 同样理解。
-    // 于是「禁言某人 600 秒」会变成「全群禁言 600 秒」——不可撤销的体感事故，
-    // 而且返回 ok:true、日志还打印「已禁言 123456 600s」，事后完全看不出来。
-    //
-    // 所以：有值但不合法 → 直接拒绝，绝不降级成全群。
-    if (userId !== undefined && userId !== null && String(userId).trim() !== '') {
-      const uid = Number(String(userId).trim());
-      if (!Number.isSafeInteger(uid) || uid <= 0) {
-        return { ok: false, error: `QQ 号非法：${userId}` };
-      }
-      params.user_id = uid;
-    }
-
     const r = await this.call('set_group_ban', params);
     if (r.ok) {
-      const who = params.user_id === undefined ? '全群' : String(params.user_id);
+      const who = String(uid);
       log.account.info(
         params.duration === 0 ? `已解除 ${who} 禁言` : `已禁言 ${who} ${params.duration}s`
       );

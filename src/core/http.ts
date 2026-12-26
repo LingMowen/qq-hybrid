@@ -1,67 +1,88 @@
-/**
- * 带超时的 fetch。
- *
- * 裸 fetch 没有超时：对端不响应又不关连接时，await 会一直挂着，
- * 既不报错也不走重连，进程看着正常实际卡死。
- * 长驻进程里所有对外请求都必须有上限。
- */
-
+/** 请求头和正文共用同一个截止时间；保持流式 Response。 */
 export interface FetchOpts extends RequestInit {
-  /** 超时毫秒。默认 15 秒。 */
   timeoutMs?: number;
-  /** 失败重试次数（不含首次）。只对网络层错误与超时重试，HTTP 4xx/5xx 不重试。 */
+  /** 只重试响应头返回前的网络失败；正文消费期间不重放请求。 */
   retries?: number;
 }
 
-/** 允许重试的错误：超时、连接层失败。HTTP 错误码不算。 */
 class RetryableError extends Error {
-  constructor(msg: string) {
-    super(msg);
-    this.name = 'RetryableError';
-  }
+  constructor(msg: string) { super(msg); this.name = 'RetryableError'; }
 }
 
 function isRetryable(e: unknown): boolean {
-  if (e instanceof RetryableError) return true;
-  const name = (e as Error)?.name;
-  return name === 'AbortError' || name === 'TimeoutError' || name === 'TypeError';
+  return ['AbortError', 'TimeoutError', 'TypeError'].includes((e as Error)?.name);
 }
 
-/**
- * 发起带超时的请求。
- *
- * 超时会抛 `RetryableError`，调用方可据此决定是否走重连。
- */
 export async function fetchWithTimeout(url: string, opts: FetchOpts = {}): Promise<Response> {
-  const { timeoutMs = 15_000, retries = 0, ...init } = opts;
-  let lastErr: unknown;
-
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  const { timeoutMs = 15_000, retries = 0, signal: external, ...init } = opts;
+  for (let attempt = 0; ; attempt++) {
+    external?.throwIfAborted();
     if (attempt > 0) {
-      // 指数退避，封顶 4 秒。这几次重试是为了吸掉瞬时抖动，
-      // 真正的长时间断线由上层重连逻辑处理，不在这里死等。
-      const wait = Math.min(4000, 500 * 2 ** (attempt - 1));
-      await new Promise((r) => setTimeout(r, wait));
+      await new Promise<void>((resolve, reject) => {
+        const done = () => { external?.removeEventListener('abort', abort); resolve(); };
+        const timer = setTimeout(done, Math.min(4000, 500 * 2 ** (attempt - 1)));
+        const abort = () => { clearTimeout(timer); external?.removeEventListener('abort', abort); reject(external?.reason); };
+        external?.addEventListener('abort', abort, { once: true });
+      });
     }
-
+    external?.throwIfAborted();
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const forwardAbort = () => ctrl.abort(external?.reason);
+    external?.addEventListener('abort', forwardAbort, { once: true });
+    const timer = setTimeout(() => ctrl.abort(new RetryableError(`${timeoutMs}ms 内无响应或正文未完成`)), timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      external?.removeEventListener('abort', forwardAbort);
+    };
     try {
       const res = await fetch(url, { ...init, signal: ctrl.signal });
-      return res;
+      if (!res.body) { cleanup(); return res; }
+      const reader = res.body.getReader();
+      let settled = false;
+      let streamController!: ReadableStreamDefaultController<Uint8Array>;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        ctrl.signal.removeEventListener('abort', abortBody);
+        cleanup();
+      };
+      const abortBody = () => {
+        if (settled) return;
+        streamController.error(ctrl.signal.reason);
+        finish();
+        void reader.cancel(ctrl.signal.reason).catch(() => {});
+      };
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          ctrl.signal.addEventListener('abort', abortBody, { once: true });
+          if (ctrl.signal.aborted) abortBody();
+        },
+        async pull(controller) {
+          try {
+            const chunk = await reader.read();
+            if (settled) return;
+            if (chunk.done) { finish(); controller.close(); }
+            else controller.enqueue(chunk.value);
+          } catch (e) {
+            if (!settled) { finish(); controller.error(e); }
+          }
+        },
+        cancel(reason) { finish(); return reader.cancel(reason); },
+      });
+      const response = new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers });
+      // Response 构造器不接收这些只读元数据，显式保留 fetch 的结果。
+      for (const key of ['url', 'redirected', 'type'] as const) {
+        Object.defineProperty(response, key, { value: res[key], configurable: true });
+      }
+      return response;
     } catch (e) {
-      lastErr = e;
-      const name = (e as Error)?.name;
-      const timedOut = name === 'AbortError';
-      const err = new RetryableError(
-        timedOut ? `${timeoutMs}ms 内无响应` : `${name ?? '请求失败'}: ${(e as Error).message}`
-      );
-      lastErr = err;
-      if (!isRetryable(err) || attempt === retries) throw err;
-    } finally {
-      clearTimeout(timer);
+      cleanup();
+      if (external?.aborted) throw external.reason;
+      const timedOut = ctrl.signal.aborted;
+      if (!timedOut && !isRetryable(e)) throw e;
+      const err = timedOut ? ctrl.signal.reason : new RetryableError(`${(e as Error)?.name ?? '请求失败'}: ${(e as Error)?.message}`);
+      if (attempt >= retries) throw err;
     }
   }
-
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }

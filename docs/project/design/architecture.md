@@ -1,315 +1,114 @@
 # 架构总览
 
-> 收端 OneBot，发端官方机器人。核心难点不是连两边，而是**两边对同一个群用的是不同的 id**。
-
----
+`qq-hybrid` 是独立运行的 Node.js 进程。OneBot 真实账号和 QQ 官方机器人都能收事件，也都有发送能力。**同一个群在两条通道上的标识不同，消息 ID 也不能跨通道使用。**
 
 ## 1. 形态
 
-```
-        群成员
-          │
-          ▼
- ┌────────────────────┐
- │  OneBot 收端        │  NapCat / SnowLuma 反向 WS
- │  全量群消息 / 通知    │  group_id（数字）、user_id（数字）
- └────────┬───────────┘
-          │ Envelope（归一化）
-          ▼
- ┌────────────────────┐
- │  内核               │  映射表 · 投递决策 · 频控预算
- └────────┬───────────┘
-          │ REST
-          ▼
- ┌────────────────────┐
- │  官方发端           │  api.bot.qq.com
- │  群聊 / 单聊 / 按钮  │  group_openid（32 位串）、msg_id + msg_seq
- └────────────────────┘
+```text
+OneBot 协议端  ←── WebSocket 客户端 ──→ OneBotReceiver  ─┐
+QQ 官方网关    ←── WebSocket 客户端 ──→ OfficialReceiver ─┤
+                                                        ▼
+                                       HybridCore → 插件钩子 / ctx
+                                           │            │
+                                  映射与在群状态     发送或群管
+                                                        │
+                                  ┌─────────────────────┴──────────────┐
+                                  ▼                                    ▼
+                         OfficialSender                          OneBot action
+                         QQ 官方 REST                       复用 OneBot 连接
 ```
 
----
+[入口](../../../src/main.ts)构造一个 [HybridCore](../../../src/core/index.ts)，两个接收器共用映射、群门禁和插件实例。框架主动连接配置指定的 OneBot WebSocket 地址，另行连接官方网关。早期的 [kakake 双生插件方案](integration-kakake.md)已放弃，部署时不需要 kakake 或跨实例共享目录。
 
 ## 2. 三个绕不过去的事实
 
-这三条不是"注意事项"，是决定框架形状的硬约束。
+### 2.1 群号与 openid 需要显式绑定
 
-### 2.1 官方只能用 openid 发，而你手里只有群号
+OneBot 给出 `group_id` 和 `user_id`，官方侧使用群和用户的 openid。`GROUP_ADD_ROBOT` 能说明机器人进入了哪个 `group_openid`，但事件里没有对应群号。两群可以同时出现相同文本，连随机挑战串也能被转发。
 
-OneBot 用 `group_id = 888888`，官方用 `group_openid = "A1B2..."`。
-官方文档里**没有任何接口**能用群号换 openid —— 只能从事件里被动学。
+[MappingStore](../../../src/route/mapping.ts) 的 `feed()` 只记录观测和候选。运维可通过 `core.issueMappingChallenge(groupId)` 取挑战串，自行发到目标群，再用 `core.pendingMappingChallenges()` 核对候选。签发本身不发消息。人工核对后调用 `core.confirmMapping(...)` 写入 `manual` 群映射。用户绑定另走 `core.mapping.upsertUser(...)`。详见[映射方案](mapping.md)。
 
-详见 [mapping.md](mapping.md)。
+### 2.2 有映射还要确认机器人在群
 
-### 2.2 `GROUP_ADD_ROBOT` 只给 openid，不给群号
+[GroupAccess](../../../src/route/group-access.ts) 按群 openid 记录成员关系。官方群消息、官方入群申请、`GROUP_ADD_ROBOT` 和 `GROUP_MSG_RECEIVE` 提供在群证据。`GROUP_DEL_ROBOT` 将该群标为不在群。旧按钮点击本身不会重新放行业务。
 
-```json
-{
-  "group_openid": "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4",
-  "op_member_openid": "...",
-  "timestamp": 1784570534
-}
-```
+- 按普通群号查询先要能解析出 openid。缺少映射时，群号路径过不了门禁，也不能靠切到 OneBot 发出去。
+- 已知群 openid 可以直接查在群状态。**官方群消息即使只有 `groupOpenid` 也可能到达插件**。当 `msg.kind === 'group'` 且缺少 `msg.groupId` 时，[`ctx.reply()`](../../../src/plugin/context.ts) 返回 `ok: false` 并提示先确认群映射，即使已知发送者的 QQ 号也不会转为私聊。
+- 在群和不在群分别缓存 60 秒和 30 秒。缓存失效后查 `getBotState()`，相同 openid 的并发查询共享结果。查询故障时沿用上次状态 10 秒，没有历史状态则拒绝。查询期间若有新的成员关系事件，以事件为准。
 
-官方知道机器人进了哪个群，但不告诉你那是什么群。
-OneBot 那边恰好反过来：知道群号，不知道 openid。
+OneBot 的群申请、带群号的通知、群动作以及群消息发送也受门禁约束。`guardGroupActions()` 处理只有申请 `flag` 或消息 ID 的动作时，会先追溯目标群。映射里的 L1/L2/L3 描述接收能力，不能代替在群判断。
 
-**两条路各自只有半个答案** —— 所以必须双路取证（时间配对 + 内容比对 + 人工标注）。
+### 2.3 机器人在群与操作者有权限是两件事
 
-### 2.3 官方机器人必须自己在群里
+插件用 `ctx.userLevel(msg)` 取身份，用 `ctx.allowAtLeast(msg, need)` 判断命令权限。等级从低到高为 `member`、`admin`、`owner`、`botAdmin`。全局 `admin.qqs` 和 `admin.openids` 名单优先于群内角色。`senderKey` 优先取 QQ 号，其次取用户 openid，绑定补齐后可能变化。
 
-只能往它已加入的群发消息。收端看到 A 群的消息，如果官方机器人不在 A 群，这条就发不回去。
+普通消息钩子应自行检查命令权限。`ctx.reply()` 的群分支和 `ctx.replyMarkdown()` 从本条消息计算 `fromAdmin`，随此次发送传入。直接调用其他发送入口不会自动继承上一条消息的身份。管理员豁免仅影响业务层每群每分钟条数，不解除在群检查、默认内容去重或官方主动配额。
 
-> 「收到什么就能发到哪里」是**假命题**。投递前必须校验映射表。
+## 3. 模块划分
 
----
-
-## 3. 与 kakake 双生插件的关系
-
-kakake 有专门为这个场景design的插件类型：**双生插件（`sssx-` 前缀）**。
-
-它的机制正好是「一份代码，同时挂在 OneBot 和官方机器人两条连接上」：
-
-| 能力 | 怎么用 |
+| 位置 | 职责 |
 |---|---|
-| 判别协议 | `ctx.frameworkEnv.protocol` → `'onebot'` \| `'qq_official'` |
-| 事件标记 | `event.onebot === true` / `event.qq_official === true` |
-| 出站分流 | `ctx.actions.call(action, params)`，框架按连接类型自动路由 |
-| 数据隔离 | 每个账号一份实例，`ctx.dataPath` 各存各的 |
+| [core/](../../../src/core/) | 配置、日志、令牌、HTTP、回声抑制、双路去重与进程内各模块的组装 |
+| [recv/](../../../src/recv/) 与 [types/](../../../src/types/index.ts) | 两个 WebSocket 客户端，归一化为 `UnifiedMessage`、`UnifiedRequest`、`UnifiedNotice`、`UnifiedInteraction` 等类型 |
+| [route/](../../../src/route/) | 映射持久化、挑战候选、在群状态与 OneBot 群动作检查 |
+| [send/](../../../src/send/) | 群级发送策略、官方 REST、主动配额、OneBot 账号门面与错误处理 |
+| [plugin/](../../../src/plugin/) | 插件上下文、分发、群管、热重载与 cron 调度 |
+| [render/](../../../src/render/) | Markdown、更新日志与图片卡片渲染 |
 
-**但注意**：不是"一个实例同时收两边"，是**两边各开一份实例**，`plugin_init` 各调一次。
+### 3.1 为什么保留账号门面
 
-这带来一个必须处理的问题：**映射表不能放在 `ctx.dataPath`**，否则两个实例互相看不见。方案见 [integration-kakake.md §4](integration-kakake.md)。
+[OneBotAccount](../../../src/send/account.ts) 将请求转给 [account/](../../../src/send/account/) 下的 request、group、member、file、message、send、profile、media 八个领域类。实现可以拆分，插件仍能直接调用 `ctx.getGroupInfo(groupId)`。八个类共用一个 `ErrorSink`，失败会覆盖最近一次错误，成功不清空。需要判断某一轮调用是否出错时，可在这一轮开始前用 `clearLastError()` 清掉旧记录。
 
----
+### 3.2 运行时约束
 
-## 4. 模块划分
+[启动脚本](../../../package.json)使用 `node --experimental-strip-types` 直接运行 TypeScript。该模式只擦除类型。需要生成赋值语句的构造函数参数属性不适用，应显式声明字段并在构造函数中赋值。仅做类型检查无法验证实际加载路径。
 
-下面是**实际代码结构**（按 `src/` 真实目录生成，不是规划稿）。行数是当前值，
-改代码后不必同步这个数字，但文件存在与否必须对得上。
+## 4. 一次完整往返
 
-```
-src/
-├── main.ts                    入口：加载配置、装插件、起框架
-├── types/index.ts             全部共享类型（消息、映射、配置、交互、发送结果）
-├── core/
-│   ├── config.ts              配置加载与校验（环境变量 > config.json > 默认值）
-│   ├── log.ts                 结构化日志（本地时间戳，按 scope 分）
-│   ├── token.ts               官方 AccessToken，2 小时刷新，提前 90 秒
-│   ├── dedup.ts               双路去重：同一条消息两侧都会到，只处理一次
-│   ├── echo.ts                回声抑制：机器人自己发的消息不再触发插件
-│   ├── http.ts                带超时与重试的 HTTP 封装
-│   └── index.ts               HybridCore：组装全部模块，对外只暴露它
-├── recv/
-│   ├── onebot.ts              OneBot v11 客户端（收事件）+ callAction（发 action）
-│   └── official.ts            官方 WebSocket 客户端（OP10/2/6/11、事件分发、交互）
-├── route/
-│   └── mapping.ts             群号 ↔ group_openid、QQ ↔ openid 的配对与持久化
-├── send/
-│   ├── official.ts            官方发送（文本 / Markdown / 富媒体 / 按钮 / 撤回）
-│   ├── dispatch.ts            投递决策：被动回复还是主动消息
-│   ├── limits.ts              频控、被动回复窗口与次数预算
-│   ├── errors.ts              错误码归类与本机可读文案
-│   ├── account.ts             门面：50 个方法转发到下面 8 个领域类
-│   └── account/               OneBot 的账号级能力，按领域拆开
-│       ├── base.ts            共用基类：一次 action 调用 + 共享失败记录槽
-│       ├── request.ts         群成员管理与入群审核
-│       ├── group.ts           群本身：信息、公告、设置、@全体
-│       ├── member.ts          群成员：列表、详情、荣誉、禁言名单
-│       ├── file.ts            群文件
-│       ├── message.ts         历史消息与消息查询
-│       ├── send.ts            发送与点赞
-│       ├── profile.ts         账号自身、好友、陌生人资料、最近会话
-│       ├── media.ts           语音、图片、登录凭据
-│       ├── mappers.ts         原始响应 → 对外类型的转换（纯函数）
-│       └── types.ts           这一层的全部类型
-├── plugin/
-│   ├── loader.ts              插件发现、加载、错误隔离
-│   └── context.ts             暴露给插件的 ctx（50 多个方法）
-└── tests/ 之外：tests/ 在项目根
-```
+以已绑定群中的一条普通群消息为例。
 
-### 4.1 为什么 `send/account.ts` 是门面而不是集中实现
+1. 接收器生成 `UnifiedMessage`，保留 `origin` 和该来源的 `id`。内核跳过自身消息，按已有映射补齐群号和 QQ 号。
+2. OneBot 侧先过滤已记录的官方发送回声。其余消息交给 `mapping.feed()` 观测，再检查在群状态。
+3. [双路去重](../../../src/core/dedup.ts)在 1.2 秒内比较不同来源的群号、发送者标识和归一化正文。缺少群号、发送者或正文时不判重。两边身份尚未对齐时，同一条消息仍可能被处理两次。
+4. [加载器](../../../src/plugin/loader.ts)依次调用可用插件的 `plugin_onmessage`。某个钩子返回 `true` 就停止往后分发。申请、通知、互动优先走各自的专用钩子，缺少专用钩子时才回落到该插件的 `plugin_onevent`。
+5. 插件调用 `ctx.reply(msg, text)`。如果本次处理的是官方事件且有用户消息 ID，发送器可带 `msg_id` 和默认递增的 `msg_seq`。如果处理的是 OneBot 副本，**OneBot 的 `message_id` 不会变成官方 `msg_id`**，官方文本发送按主动消息处理。
+6. 发送通过群级策略后，官方发送器按群号查映射，向 `POST /v2/groups/{group_openid}/messages` 投递。成功后记账并登记回声。普通文本失败时按下表判断是否再用真实账号发送。
 
-`send/account.ts` 从 2342 行拆成了「1 个门面 + 8 个领域类 + 映射层 + 类型层」。
-门面里只剩 50 个单行转发：
+## 5. 投递决策表
 
-```ts
-getGroupInfo(groupId: string) {
-  return this.group.getGroupInfo(groupId);
-}
-```
-
-**为什么保留这一层转发**：`PluginContext` 的 50 多个方法名是对插件的公开契约
-（`ctx.getGroupInfo(...)`）。如果让插件改写成 `ctx.account.group.getGroupInfo(...)`，
-那是破坏性变更，插件代码也会变长。模块化要的是实现分文件，不是把公开 API 拆碎。
-
-转发方法**不写返回类型**，交给 TypeScript 从领域类推断——领域类的返回类型就是
-原来那个，推断结果等价，还能少一层重复声明（早先照抄返回类型时，`Promise<ApproveResult>`
-这类名字都需要额外 import 进来）。
-
-### 4.2 8 个领域类共享一个失败记录槽
-
-`base.ts` 导出 `ErrorSink { lastError }`，门面构造时 `createErrorSink()` 建**一次**，
-传给全部 8 个领域类。它们不各自继承出私有字段。
-
-差别是实测出来的：继承私有字段的写法看起来一样、跑起来也「有值」，但
-`clearLastError()` 只能清掉当前领域自己那份。插件先调群接口失败、再清一次、
-再调资料接口，查到的会是群那次留下的旧错误——比没有这个字段更误导。
-
-`call()` 成功时**不清** sink：调用方可能想统计「这一批里有几次失败」，逐次清掉
-就看不到了。只在真的失败时覆盖成最新那条。
-
-### 4.3 `--experimental-strip-types` 带来的硬约束
-
-运行方式是 `node --experimental-strip-types`，那是 **strip-only** 模式：只删类型、
-不做任何代码转换。因此**不能用构造函数参数属性**：
-
-```ts
-// 不行，运行时报 ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX
-constructor(protected readonly transport: ActionTransport) {}
-
-// 只能这样
-protected readonly transport: ActionTransport;
-constructor(transport: ActionTransport) { this.transport = transport; }
-```
-
-同理 `enum`、`namespace`、装饰器参数元数据在这个模式下也都不可用。
-**这条 `tsc` 查不出来，只有实际跑才炸**——所以每次改完都要真启动一次。
-
-### 4.4 哪些是宿主无关的
-
-`route/`、`types/`、`send/official.ts`、`send/dispatch.ts`、`send/limits.ts`
-与宿主无关，无论挂 kakake 还是自建进程都能直接复用。`send/account/` 反过来——
-它整层都依赖 OneBot 协议端存在。
-
----
-
-## 5. 一次完整往返
-
-```
-1. 群里有人发「/投票 开始 今晚吃什么」
-2. OneBot 收到 message/group：group_id=888888, user_id=10001, message_id=8888
-3. normalize → Envelope{channel:'onebot', groupId:888888, triggerId:'8888', text:'/投票 开始 今晚吃什么'}
-4. bus 派发给业务层
-5. 业务产出回复，调 deliver({ target:{groupId:888888}, replyTo:{triggerId:'8888'}, message:{kind:'text',...} })
-6. resolver：888888 → 查映射 → group_openid = "A1B2..."
-   └─ 查不到 → 立即失败 UNMAPPED_GROUP + 告警（绝不猜）
-7. 判断被动窗口：距事件 < 60 分钟 且 该 triggerId 已用 < 5 次 → mode=passive
-8. 组装请求：{ content, msg_type:0, msg_id:'8888', msg_seq: nextSeq('8888') }
-9. POST /v2/groups/{group_openid}/messages
-10. 记录结果、扣预算、msg_seq++
-```
-
----
-
-## 6. 投递决策表
-
-| 条件 | 动作 |
+| 插件调用或操作 | 路径和条件 |
 |---|---|
-| openid 已知 + 窗口内 + 次数未用尽 | **被动回复**（带 `msg_id` + 递增 `msg_seq`） |
-| openid 已知 + 窗口过期/次数用尽 | 主动消息（查 1000/群/天 与 QPM） |
-| openid 未知 | **拒绝投递**，记 `UNMAPPED_GROUP`，提示补映射 |
-| 多个官方机器人可用 | 按 `preferredBot` 配置 |
+| `ctx.sendToGroup()`、有群号的 `ctx.reply()` | 普通群文本先走官方。官方失败、且 `fallback.enabled` 与 `onebot.allowSend` **都已开启**时，满足任一条件即可考虑 OneBot，即剩余有效额度不高于阈值（默认 1），或 `shouldFallback()` 命中。回退前再次检查在群状态，发送者会改变。两个开关默认都是 `false`：账号腿默认只做操作（`@全体`、撤回、禁言、踢人、审核、查询），不发言。 |
+| 带按钮的群文本、Markdown、本地图片、URL 群媒体 | 走官方，经过群级策略，不自动改成 OneBot 纯文本。 |
+| `ctx.replyByEvent()` | 官方 `event_id` 被动回复。允许重复内容，仍计入群级条数。需要 ACK 的互动由内核先发起回执，不等待插件处理。 |
+| `ctx.sendGroupMsg()` | 走 OneBot `send_group_msg`，与其他群消息共用群级策略；`onebot.allowSend` 关闭时纯文本直接返回失败、不发起请求，但**含 `at` 段的消息段照样发出**（`@全体`、入群欢迎 `@` 新人只能由真实账号发，官方腿不支持任意 `@`）。 |
+| `ctx.sendPrivate()`、有 QQ 号的私聊文本回复 | 走 OneBot 真实账号；受 `onebot.allowSend` 约束（默认关）。官方私聊媒体与官方私聊撤回需另查用户 openid 映射。 |
+| 成员禁言、踢人 | [群管模块](../../../src/plugin/moderation.ts)优先尝试在线且标识齐全的 OneBot，有群和成员 openid 时可改走官方。全群禁言只走 OneBot。 |
+| `ctx.moderation.recall()` | 只走消息的 `origin` 对应通道。来源缺失或非法时直接返回 `ok: false, via: 'none'`，不试投另一条通道。 |
 
----
+[调度器](../../../src/send/dispatch.ts)的 `shouldFallback()` 识别 `40034100`、`40034105`、`40034128`、`40034103`、配额不足、官方通道异常和映射拒绝标记。它只负责分类，不能越过前置群门禁。具体插件接口见[接口契约](../interface-contract.md)。
 
-## 7. 频控与时效（摘要）
+## 6. 频控与时效
 
-| 项 | 数字 |
+| 层次 | 本地实现 |
 |---|---|
-| 群被动回复有效期 | 60 分钟 |
-| 群被动回复次数 | 5 次（管理员 50 次） |
-| 单聊被动 | 60 分钟 / 4 次 |
-| 群主动消息 | 60 qpm / 20 qpm 单群 / 1000 条每天每群 |
-| 按钮响应 | 3 秒内 |
-| AccessToken | 7200 秒，提前 60 秒刷新 |
+| 群级业务策略 | 默认每群每分钟 5 条，默认 60 秒内同群同内容去重。开启去重且未要求允许重复时，在途同文共用一次发送。成功时后续调用在调度器层得到 `deduped: true`，失败时共享失败结果。 |
+| [官方主动配额](../../../src/send/limits.ts) | 默认全局每分钟 60 条、单关系每分钟 20 条、每个关系北京时间每日 1000 条。主动发送先同步预占，成功按完成时间记账，失败释放。本地图片在上传前预占。 |
+| [官方被动回复](../../../src/send/official.ts) | 请求中有 `msg_id` 或 `event_id` 时不扣本地主动额度。消息 POST 的网络重试次数为被动 1 次、主动 0 次。发送路径没有按本地时钟或回复次数自动转主动的步骤，平台仍可能拒绝。 |
+| [AccessToken](../../../src/core/token.ts) | 按返回的 `expires_in` 计算有效期，缺省 7200 秒。取用时若剩余不超过 90 秒就刷新，并发刷新共享同一请求。 |
 
-完整数字见 [../reference/notes/constraints.md](../../reference/notes/constraints.md)。
+业务条数和官方主动额度都计入在途请求，防止并发发送同时占用最后一个名额。配额计数与回复序号保存在进程内，重启会清空本地记录，平台侧限制仍然有效。
 
----
+## 7. 启动、重载与停止
 
-## 8. 部署形态
+- **启动**。入口切到项目根目录，读取配置。常驻模式初始化日志并校验配置，随后 `core.start()` 加载插件、按配置启动热重载和任务调度，再连接两条 WebSocket。`npm run status` 只读本地静态信息，提前返回，不连接通道或初始化插件。
+- **钩子与任务**。`PLUGIN_HOOK_TIMEOUT_MS` 默认 20 秒。超时只结束框架的等待，原 Promise 仍可能产生副作用。消息分发可继续处理下一个插件。[调度器](../../../src/plugin/scheduler.ts)保留同一任务的运行锁直到实际结束。
+- **热重载**。[重载器](../../../src/plugin/hot-reload.ts)按目录指纹判断变更，先暂停旧实例，等待在途工作结束并执行清理，再加载新版。排空或清理未完成、初始化超时仍在运行时保持隔离。新版加载失败且没有未完成的初始化时，才尝试恢复旧版。
+- **插件设置**。覆盖项先写入 `data/plugin-settings/`，再尝试重载。关闭热重载时可保存成功但 `reloaded: false`。重载失败时会报告配置已保存但未应用。
+- **停止**。`SIGINT` 或 `SIGTERM` 触发 `core.stop()`。内核停止调度和文件监听，暂停插件，限时等待收尾，卸载插件后关闭两条连接。入口随后关闭日志并退出。
 
-```
-┌──────────────────────────────────────────┐
-│              同一台机器                    │
-│                                          │
-│  NapCat ──反向WS──► kakake :8787          │
-│                      │                   │
-│                      ├─ sssx-plugin-hybrid（收 OneBot）
-│                      │        │           │
-│                      │        ▼           │
-│                      │   data/hybrid-shared/group-links.json
-│                      │        ▲           │
-│                      └─ sssx-plugin-hybrid（发官方）
-│                               │           │
-└───────────────────────────────┼───────────┘
-                                ▼
-                        api.bot.qq.com
-```
+## 8. 部署与凭据
 
-两套凭据互不相干：
+[配置加载器](../../../src/core/config.ts)按环境变量、`config.json`、默认值的优先级取值。入口读取 `.env` 时只补充尚未设置的环境变量。OneBot 使用 `QQH_ONEBOT_URL` 和 `QQH_ONEBOT_TOKEN`，官方侧使用 `QQH_OFFICIAL_APP_ID` 和 `QQH_OFFICIAL_SECRET`。密钥不要写进代码或文档。
 
-- NapCat：OneBot `accessToken`（当前为空，只监听本机）
-- 官方机器人：`appId` `1904990250` + `clientSecret`
-
----
-
-## 9. 凭据管理
-
-**不要**把 `appSecret` 写进代码或提交进仓库。
-
-推荐从环境变量读：
-
-```bash
-QQ_BOT_APP_ID=1904990250
-QQ_BOT_CLIENT_SECRET=<secret>
-```
-
-当前 kakake 把 `appSecret` **明文**存在它自己安装目录下的 `data/connections.json` 里（不是本项目的 `data/`）—— 那是宿主的行为，本框架不复刻。
-
----
-
-## 10. 实现顺序
-
-按这个顺序做，每一步都能独立验证：
-
-```
-1. 打通 token
-   └─ 验证：能拿到 access_token，打印 expires_in
-
-2. 手工标注一条映射
-   └─ 验证：group-links.json 里有记录
-
-3. 发一条纯文本到测试群
-   └─ 验证：群里真的收到
-
-4. 接 OneBot 事件，能打印出 Envelope
-   └─ 验证：群里说话，日志有 groupId + text
-
-5. 串起来：OneBot 收到 → 官方发出
-   └─ 验证：@机器人 后，官方机器人回话
-
-6. 做被动回复（带 msg_id + msg_seq）
-   └─ 验证：同一 triggerId 连发两条，第二条不失败
-
-7. 做映射自动学习（手段 A）
-   └─ 验证：把机器人拉进一个新群，日志出现 paired
-
-8. 做频控预算
-   └─ 验证：超限被拦住而不是被平台打回
-
-9. 按钮交互（可选）
-   └─ 验证：点击 3 秒内有响应
-```
-
-**第 2 步不要跳过。** 先用人工标注跑通发送，再去啃自动学习——否则调试时分不清是映射问题还是发送问题。
-
----
-
-## 11. 明确不做的事
-
-- 不接管现有 `kakake-plugin-vote`（继续跑 OneBot）
-- 不替代 NapCat / SnowLuma（它继续负责登录与协议）
-- 不做消息持久化（业务插件自己决定）
-- 不做 Web 管理界面（先用 kakake 自带的）
+群和用户映射默认保存在 `data/group-links.json`。OneBot 协议端负责真实账号登录，框架负责连接和分发。部署与排查见[运维手册](../ops-manual.md)，插件开发见[插件指南](../plugin-guide.md)，设计取舍见[决策记录](../decisions.md)。

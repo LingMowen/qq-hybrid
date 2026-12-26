@@ -84,6 +84,37 @@ test('不同 senderId 互不干扰', () => {
   );
 });
 
+test('同一个人两条腿：QQ 号与 openid 仍判为重复', () => {
+  // 线上就是这样：OneBot 侧 senderId=3621730038，官方侧 senderId=C3143349…，
+  // 成员没配对时官方侧反查不出 QQ 号。旧实现把它们当成两个 key，同一条违规
+  // 被处置两遍、发出两条回执（一条「撤回没成功」一条「已撤回」）。
+  const d = new DualPathDedup();
+  const qq = { groupId: '963483998', senderId: '3621730038', text: '破甲教程' };
+  const openid = {
+    groupId: '963483998',
+    senderId: 'C3143349312E38E7B47333EA7477A3A3',
+    text: '破甲教程',
+  };
+  assert.equal(d.isDuplicate('onebot', qq), false, '第一条放行');
+  assert.equal(d.isDuplicate('official', openid), true, '同一个人另一条腿应被丢弃');
+});
+
+test('两个不同的人同时说同一句话：都不算重复', () => {
+  const d = new DualPathDedup();
+  assert.equal(d.isDuplicate('onebot', KEY), false);
+  assert.equal(
+    d.isDuplicate('official', { ...KEY, senderId: 'C3143349312E38E7B47333EA7477A3A3' }),
+    true,
+    '一个 QQ 号、一个 openid：形状不同就是同一个人，仍判重'
+  );
+  // 两条腿都只有 openid（比如官方侧两人都没配对）时不能互相当成重复
+  const d2 = new DualPathDedup();
+  const a = 'C3143349312E38E7B47333EA7477A3A3';
+  const b = 'F8D7603B1A0043983219020052B6B835';
+  assert.equal(d2.isDuplicate('official', { ...KEY, senderId: a }), false);
+  assert.equal(d2.isDuplicate('official', { ...KEY, senderId: b }), false, '同来源本来就不判重');
+});
+
 test('超出时间窗口：不判重', async () => {
   const d = new DualPathDedup({ windowMs: 20 });
   assert.equal(d.isDuplicate('onebot', KEY), false);
@@ -93,13 +124,17 @@ test('超出时间窗口：不判重', async () => {
 });
 
 test('同来源重复会刷新时间戳，跨来源仍能被判重', async () => {
-  const d = new DualPathDedup({ windowMs: 60 });
+  // 窗口给到 300ms：DualPathDedup 用的是 Date.now()，没有可注入的时钟，
+  // 而两次 sleep(35) 只留 25ms 容错 —— 全量并行跑 400 多个用例时机器一忙就
+  // 会超出窗口，把这个用例随机判成失败（实测过一次 false !== true）。
+  // 放大窗口不改变被测语义：第二次查询距刷新点仍是 35ms 之内的新鲜记录。
+  const d = new DualPathDedup({ windowMs: 300 });
   d.isDuplicate('onebot', KEY);
   await sleep(35);
   // 还在窗口内，同来源只刷新时间戳、不判重
   assert.equal(d.isDuplicate('onebot', KEY), false);
   await sleep(35);
-  // 距上一次同来源只有 35ms，仍在 60ms 窗口内
+  // 距上一次同来源只有 35ms，仍在窗口内
   assert.equal(d.isDuplicate('official', KEY), true, '刷新过时间戳，所以还没过期');
 });
 

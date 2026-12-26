@@ -12,6 +12,7 @@
  */
 
 import type { PluginContext } from './context.ts';
+import { pluginAvailable, trackPluginWork, waitBounded, PLUGIN_HOOK_TIMEOUT_MS } from './loader.ts';
 import { parseCron } from './cron.ts';
 
 /** 插件声明的一条定时任务。 */
@@ -62,6 +63,7 @@ export class PluginScheduler {
   private readonly fired = new Map<string, string>();
   /** 正在跑的任务键：上一轮还没结束就不再叠一次。 */
   private readonly running = new Set<string>();
+  private readonly pending = new Set<Promise<void>>();
   /** 已经报过的错，避免每分钟刷同一条日志。 */
   private readonly warned = new Set<string>();
 
@@ -87,11 +89,15 @@ export class PluginScheduler {
     this.stopped = true;
   }
 
+  async drain(timeoutMs = PLUGIN_HOOK_TIMEOUT_MS): Promise<boolean> {
+    return !(await waitBounded(Promise.allSettled([...this.pending]), timeoutMs)).timedOut;
+  }
+
   /** 当前声明了多少条任务（诊断 / 测试用）。 */
   describe(): Array<{ plugin: string; name: string; cron: string }> {
     const out: Array<{ plugin: string; name: string; cron: string }> = [];
     for (const host of this.opts.getHosts()) {
-      if (!host.enabled || typeof host.hooks?.plugin_schedules !== 'function') continue;
+      if (!pluginAvailable(host) || typeof host.hooks?.plugin_schedules !== 'function') continue;
       let list: PluginSchedule[] = [];
       try {
         list = host.hooks.plugin_schedules(host.ctx) ?? [];
@@ -117,7 +123,7 @@ export class PluginScheduler {
     if (this.fired.size > 500) this.fired.clear();
 
     for (const host of this.opts.getHosts()) {
-      if (!host.enabled) continue;
+      if (!pluginAvailable(host)) continue;
       if (typeof host.hooks?.plugin_schedules !== 'function') continue;
 
       let list: PluginSchedule[] = [];
@@ -161,7 +167,9 @@ export class PluginScheduler {
           continue;
         }
 
-        void this.runOne(host, s, key);
+        const pending = this.runOne(host, s, key);
+        this.pending.add(pending);
+        void pending.finally(() => this.pending.delete(pending));
       }
     }
   }
@@ -170,7 +178,10 @@ export class PluginScheduler {
     this.running.add(key);
     const started = Date.now();
     try {
-      await schedule.run(host.ctx);
+      const raw = trackPluginWork(host, () => pluginAvailable(host) ? schedule.run(host.ctx) : undefined);
+      const result = await waitBounded(raw);
+      if (result.timedOut) this.opts.log.warn(`${host.id} 的「${schedule.name}」执行超时，仍保留运行锁直到任务结束`);
+      await raw;
       this.opts.log.info(`${host.id} 的「${schedule.name}」执行完成（${Date.now() - started}ms）`);
     } catch (e) {
       this.opts.log.error(

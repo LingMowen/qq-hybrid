@@ -11,6 +11,7 @@
 import type { SendResult, ChatKind, Keyboard } from '../types/index.ts';
 import { createHash } from 'node:crypto';
 import { log } from '../core/log.ts';
+import { GROUP_INACTIVE } from '../route/group-access.ts';
 import { SendLimiter } from './limits.ts';
 import { describeError } from './errors.ts';
 import { fetchWithTimeout } from '../core/http.ts';
@@ -146,6 +147,20 @@ export interface OfficialGroupInfo {
   unionGroupOpenid?: string;
 }
 
+/** 指令面板里的一个元素。 */
+export interface CommandPanelItem {
+  /** `command` 点击后把 `name` 填进输入框；`link` 打开 `link`。 */
+  type: 'command' | 'link';
+  /** **最多 14 字符**（约 7 个汉字）。type=command 时它就是要发的那条指令。 */
+  name: string;
+  /** 最多 30 字符（约 15 个汉字）。 */
+  desc?: string;
+  /** true 时只有群/频道管理员能点。 */
+  only_admin?: boolean;
+  /** 仅 type=link。 */
+  link?: string;
+}
+
 /** 被动回复的上下文。带了这个才计入被动回复额度。 */
 export interface ReplyContext {
   /** 被动回复的消息 ID。 */
@@ -154,9 +169,25 @@ export interface ReplyContext {
   eventId?: string;
   /** 同一 msg_id 的回复序号，默认 1。重复的 msg_id+msg_seq 会发送失败。 */
   msgSeq?: number;
+  /**
+   * 这条是被群主/管理员触发的。
+   *
+   * 群级频控（每分钟 N 条）把管理员触发的那部分排除在外——他让机器人说话，
+   * 那就该说话，不该被插件自己的防刷闸卡住。判定依据是消息事件自带的
+   * `role`，拿不到就当普通成员（宁可多限一条，也不放开闸门）。
+   */
+  fromAdmin?: boolean;
+  /**
+   * 允许和刚发过的内容重复。
+   *
+   * 只给「内容固定、重复本身就是意义」的消息用：整点报时、每日签到提醒。
+   * 别拿它当免死金牌——路径一变（比如带上了时间戳），去重本来就拦不住。
+   */
+  allowRepeat?: boolean;
 }
 
 export interface OfficialSendOptions {
+  groupAllowed?: (groupIdOrOpenid: string) => Promise<boolean>;
   tokens: TokenManager;
   mapping: MappingStore;
   /**
@@ -173,6 +204,24 @@ export interface OfficialSendOptions {
    * 「非 JSON 响应」与「主动消息不重试」这两条行为。生产代码不要传。
    */
   apiBase?: string;
+}
+
+/**
+ * 生成带本地时区偏移的 RFC3339 时间串（如 2026-08-05T11:23:05+08:00）。
+ *
+ * 不用 toISOString()：它给的是 UTC、Z 结尾，虽然也合规，但平台示例全是
+ * 带偏移的写法。禁言是「到点必须准确解除」的动作，少一层换算猜测更好。
+ */
+function rfc3339(d: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const offset = -d.getTimezoneOffset();
+  const sign = offset >= 0 ? '+' : '-';
+  const abs = Math.abs(offset);
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` +
+    `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+  );
 }
 
 export class OfficialSender {
@@ -194,6 +243,49 @@ export class OfficialSender {
    * 上限 2000 条，超出丢最旧的——被动回复窗口本身只有 60 分钟。
    */
   private readonly selfMessageIds = new Set<string>();
+
+  /**
+   * 被平台拦过「主动消息」的群（40034105）。
+   *
+   * 平台没有查询接口，这个状态只能撞一次错误学回来：群主关掉「机器人主动在
+   * 群聊内发言」之后，任何不带 msg_id 的群消息都会被拒。之后只要有一次主动
+   * 消息成功，就说明开关被打开了，立刻清掉。
+   * 授权指引靠它决定「权限没开时还要不要再提醒群主」。
+   */
+  private readonly proactiveStateByGroup = new Map<string, 'blocked' | 'ok'>();
+
+  /**
+   * 记下这个群的主动消息还能不能发。
+   *
+   * 只看主动消息：被动回复成功不代表主动能发，拿它当判据会把真正的问题盖住。
+   */
+  private noteProactive(groupId: string, isPassive: boolean, res: SendResult): void {
+    if (isPassive) return;
+    const gid = String(groupId);
+    if (res.ok) {
+      if (this.proactiveStateByGroup.get(gid) === 'blocked') {
+        log.send.info(`群 ${gid} 的主动消息恢复了`);
+      }
+      this.proactiveStateByGroup.set(gid, 'ok');
+      return;
+    }
+    if (!(res.error ?? '').includes('40034105')) return;
+    if (this.proactiveStateByGroup.get(gid) === 'blocked') return;
+    this.proactiveStateByGroup.set(gid, 'blocked');
+    log.send.warn(`群 ${gid} 的主动消息被平台拦下（40034105），之后只能被动回复`, {
+      hint: '群主需在手机 QQ 的机器人资料卡里打开「机器人主动在群聊内发言」',
+    });
+  }
+
+  /**
+   * 这个群的主动消息现在处于什么状态。
+   *
+   * `unknown` 是刚启动、还没发过主动消息时的真实状态，不能当成 `ok`：
+   * 当成 ok 会让授权指引在开关其实关着时一声不吭。
+   */
+  proactiveState(groupId: string): 'blocked' | 'ok' | 'unknown' {
+    return this.proactiveStateByGroup.get(String(groupId)) ?? 'unknown';
+  }
 
   constructor(opts: OfficialSendOptions) {
     this.opts = opts;
@@ -221,12 +313,15 @@ export class OfficialSender {
     reply?: ReplyContext,
     keyboard?: Keyboard
   ): Promise<SendResult> {
+    if (this.opts.groupAllowed && !(await this.opts.groupAllowed(String(groupId)))) {
+      return { ok: false, error: GROUP_INACTIVE };
+    }
     const link = this.opts.mapping.byGroupId(groupId);
 
     if (!link) {
       // 这是最重要的一条告警。没有映射时绝不能瞎猜。
       log.send.error(`拒绝发送：群 ${groupId} 没有 openid 映射`, {
-        hint: '需要先让该群产生一条两条通道都能看到的消息来配对，或手工写入映射表',
+        hint: '请由可信操作者核对群号与群 openid 后调用 confirmMapping 确认绑定',
       });
       return { ok: false, rejectedByMapping: true, error: `群 ${groupId} 无映射` };
     }
@@ -236,29 +331,26 @@ export class OfficialSender {
       log.send.warn(`群 ${groupId} 是 L3 档（官方侧收不到任何事件），发出后不会有互动`);
     }
 
-    const isPassive = Boolean(reply?.msgId || reply?.eventId);
-    const verdict = this.limiter.check(groupId, isPassive);
-    if (!verdict.allowed) {
-      return { ok: false, error: verdict.reason ?? '配额不足' };
-    }
-
+    const fields = this.replyFields(reply);
+    const isPassive = Boolean(fields.msg_id || fields.event_id);
     const body: Record<string, unknown> = {
       msg_type: 0,
       content: text,
-      ...this.replyFields(reply),
+      ...fields,
     };
     // 挂按钮：群里消息可以带 keyboard，用户点了会推 INTERACTION_CREATE
     if (keyboard) body.keyboard = keyboard;
 
-    const res = await this.post(
+    const res = await this.withReservation(groupId, isPassive, () => this.post(
       `/v2/groups/${encodeURIComponent(link.group_openid)}/messages`,
       body,
       isPassive
-    );
+    ));
+
+    this.noteProactive(groupId, isPassive, res);
 
     // 上报「这条是我发的」，供上层抑制回声
     if (res.ok) {
-      this.limiter.commit(groupId, isPassive);
       this.opts.onSent?.(groupId, text);
     }
 
@@ -277,25 +369,20 @@ export class OfficialSender {
     reply?: ReplyContext,
     keyboard?: Keyboard
   ): Promise<SendResult> {
-    const isPassive = Boolean(reply?.msgId || reply?.eventId);
-    const verdict = this.limiter.check(userOpenid, isPassive);
-    if (!verdict.allowed) {
-      return { ok: false, error: verdict.reason ?? '配额不足' };
-    }
-
+    const fields = this.replyFields(reply);
+    const isPassive = Boolean(fields.msg_id || fields.event_id);
     const body: Record<string, unknown> = {
       msg_type: 0,
       content: text,
-      ...this.replyFields(reply),
+      ...fields,
     };
     if (keyboard) body.keyboard = keyboard;
 
-    const res = await this.post(
+    const res = await this.withReservation(userOpenid, isPassive, () => this.post(
       `/v2/users/${encodeURIComponent(userOpenid)}/messages`,
       body,
       isPassive
-    );
-    if (res.ok) this.limiter.commit(userOpenid, isPassive);
+    ));
     return res;
   }
 
@@ -340,7 +427,8 @@ export class OfficialSender {
       log.send.error(`群 ${groupId} 无映射且不是 openid，查不了群内状态`);
       return undefined;
     }
-    const r = await this.getJson<Record<string, unknown>>(`/v2/groups/${openid}/bot_state`);
+    // 明确的非群成员响应返回空状态；网络/服务故障仍返回 undefined，供上层保留已确认状态。
+    const r = await this.getJson<Record<string, unknown>>(`/v2/groups/${openid}/bot_state`, {});
     if (!r) return undefined;
     return {
       memberOpenid: r.member_openid as string | undefined,
@@ -512,6 +600,7 @@ export class OfficialSender {
 
     // ② PUT 每一片 + ③ 逐片确认
     for (const part of prep.parts) {
+      if (!(await this.groupPathAllowed(basePath))) return undefined;
       const idx = Number(part.index) || 1;
       if (!part.presigned_url) {
         log.send.error(`${label}本地文件上传：第 ${idx} 片没有 presigned_url`);
@@ -618,10 +707,13 @@ export class OfficialSender {
     reply?: ReplyContext,
     keyboard?: Keyboard
   ): Promise<SendResult> {
+    if (this.opts.groupAllowed && !(await this.opts.groupAllowed(String(groupId)))) {
+      return { ok: false, error: GROUP_INACTIVE };
+    }
     const link = this.opts.mapping.byGroupId(groupId);
     if (!link) {
       log.send.error(`拒绝发送：群 ${groupId} 没有 openid 映射（本地媒体同样不猜）`, {
-        hint: '需要先让该群产生一条两条通道都能看到的消息来配对，或手工写入映射表',
+        hint: '请由可信操作者核对群号与群 openid 后调用 confirmMapping 确认绑定',
       });
       return { ok: false, rejectedByMapping: true, error: `群 ${groupId} 无映射` };
     }
@@ -629,34 +721,33 @@ export class OfficialSender {
       log.send.warn(`群 ${groupId} 是 L3 档（官方侧收不到任何事件），发出后不会有互动`);
     }
 
-    // 先查配额再上传：上传不占发送配额，但配额不足时不该白传一次文件
-    const isPassive = Boolean(reply?.msgId || reply?.eventId);
-    const verdict = this.limiter.check(groupId, isPassive);
-    if (!verdict.allowed) {
-      return { ok: false, error: verdict.reason ?? '配额不足' };
-    }
+    // 先预占再上传；上传不是另一条消息，整次操作只结算一份配额。
+    const fields = this.replyFields(reply);
+    const isPassive = Boolean(fields.msg_id || fields.event_id);
+    const res = await this.withReservation(groupId, isPassive, async () => {
+      const up = await this.uploadGroupMediaLocal(link.group_openid, data, fileName, fileType);
+      if (!up) return { ok: false, error: '本地媒体上传失败' };
 
-    const up = await this.uploadGroupMediaLocal(link.group_openid, data, fileName, fileType);
-    if (!up) return { ok: false, error: '本地媒体上传失败' };
+      const body: Record<string, unknown> = {
+        msg_type: 7,
+        media: { file_info: up.fileInfo },
+        ...fields,
+      };
+      if (keyboard) body.keyboard = keyboard;
 
-    const body: Record<string, unknown> = {
-      msg_type: 7,
-      media: { file_info: up.fileInfo },
-      ...this.replyFields(reply),
-    };
-    if (keyboard) body.keyboard = keyboard;
+      // 第三参是 retriable，语义是「能不能重试」，所以要传 isPassive 而不是取反：
+      //   - 被动回复带 msg_id + msg_seq，平台联合防重，重试安全 → 可重试
+      //   - 主动消息不带 msg_id，网络层一重发就是同一张图在群里出现两次 → 不重试
+      return this.post(
+        `/v2/groups/${encodeURIComponent(link.group_openid)}/messages`,
+        body,
+        isPassive
+      );
+    });
 
-    // 第三参是 retriable，语义是「能不能重试」，所以要传 isPassive 而不是取反：
-    //   - 被动回复带 msg_id + msg_seq，平台联合防重，重试安全 → 可重试
-    //   - 主动消息不带 msg_id，网络层一重发就是同一张图在群里出现两次 → 不重试
-    const res = await this.post(
-      `/v2/groups/${encodeURIComponent(link.group_openid)}/messages`,
-      body,
-      isPassive
-    );
+    this.noteProactive(groupId, isPassive, res);
 
     if (res.ok) {
-      this.limiter.commit(groupId, isPassive);
       // 记一笔「这条是我们发的」。官方发的图从 OneBot 侧还会再看一次，
       // 不认出来就会自激；onSent 只上报事实，判断在上层。
       this.opts.onSent?.(groupId, `[图片 ${fileName}]`);
@@ -678,26 +769,26 @@ export class OfficialSender {
     url: string,
     fileType: MediaFileType = 1
   ): Promise<SendResult> {
+    if (this.opts.groupAllowed && !(await this.opts.groupAllowed(String(groupId)))) {
+      return { ok: false, error: GROUP_INACTIVE };
+    }
     const link = this.opts.mapping.byGroupId(groupId);
     if (!link) {
       log.send.error(`拒绝发送富媒体：群 ${groupId} 没有 openid 映射`);
       return { ok: false, rejectedByMapping: true, error: `群 ${groupId} 无映射` };
     }
 
-    const verdict = this.limiter.check(groupId, false);
-    if (!verdict.allowed) {
-      return { ok: false, error: verdict.reason ?? '配额不足' };
-    }
+    const res = await this.withReservation(groupId, false, async () => {
+      const up = await this.uploadGroupMedia(link.group_openid, url, fileType);
+      if (!up) return { ok: false, error: '富媒体上传失败' };
 
-    const up = await this.uploadGroupMedia(link.group_openid, url, fileType);
-    if (!up) return { ok: false, error: '富媒体上传失败' };
-
-    const res = await this.post(
-      `/v2/groups/${encodeURIComponent(link.group_openid)}/messages`,
-      { msg_type: 7, media: { file_info: up.fileInfo } },
-      false
-    );
-    if (res.ok) this.limiter.commit(groupId, false);
+      return this.post(
+        `/v2/groups/${encodeURIComponent(link.group_openid)}/messages`,
+        { msg_type: 7, media: { file_info: up.fileInfo } },
+        false
+      );
+    });
+    this.noteProactive(groupId, false, res);
     return res;
   }
 
@@ -707,21 +798,16 @@ export class OfficialSender {
     url: string,
     fileType: MediaFileType = 1
   ): Promise<SendResult> {
-    const verdict = this.limiter.check(userOpenid, false);
-    if (!verdict.allowed) {
-      return { ok: false, error: verdict.reason ?? '配额不足' };
-    }
+    return this.withReservation(userOpenid, false, async () => {
+      const up = await this.uploadPrivateMedia(userOpenid, url, fileType);
+      if (!up) return { ok: false, error: '富媒体上传失败' };
 
-    const up = await this.uploadPrivateMedia(userOpenid, url, fileType);
-    if (!up) return { ok: false, error: '富媒体上传失败' };
-
-    const res = await this.post(
-      `/v2/users/${encodeURIComponent(userOpenid)}/messages`,
-      { msg_type: 7, media: { file_info: up.fileInfo } },
-      false
-    );
-    if (res.ok) this.limiter.commit(userOpenid, false);
-    return res;
+      return this.post(
+        `/v2/users/${encodeURIComponent(userOpenid)}/messages`,
+        { msg_type: 7, media: { file_info: up.fileInfo } },
+        false
+      );
+    });
   }
 
   /**
@@ -740,23 +826,28 @@ export class OfficialSender {
     reply?: ReplyContext,
     keyboard?: Keyboard
   ): Promise<SendResult> {
+    if (this.opts.groupAllowed && !(await this.opts.groupAllowed(String(groupId)))) {
+      return { ok: false, error: GROUP_INACTIVE };
+    }
     const link = this.opts.mapping.byGroupId(groupId);
     if (!link) {
       log.send.error(`拒绝发送 Markdown：群 ${groupId} 没有 openid 映射`);
       return { ok: false, rejectedByMapping: true, error: `群 ${groupId} 无映射` };
     }
-    const isPassive = Boolean(reply?.msgId || reply?.eventId);
+    const fields = this.replyFields(reply);
+    const isPassive = Boolean(fields.msg_id || fields.event_id);
     const body: Record<string, unknown> = {
       msg_type: 2,
       markdown: { content: markdown },
-      ...this.replyFields(reply),
+      ...fields,
     };
     if (keyboard) body.keyboard = keyboard;
-    const res = await this.post(
+    const res = await this.withReservation(groupId, isPassive, () => this.post(
       `/v2/groups/${encodeURIComponent(link.group_openid)}/messages`,
       body,
       isPassive
-    );
+    ));
+    this.noteProactive(groupId, isPassive, res);
     if (res.ok) this.opts.onSent?.(groupId, markdown);
     return res;
   }
@@ -844,8 +935,15 @@ export class OfficialSender {
     };
   }
 
+  private async groupPathAllowed(path: string): Promise<boolean> {
+    const match = /^\/v2\/groups\/([^/?]+)/.exec(path);
+    if (!match || /\/bot_state(?:\?|$)/.test(path) || !this.opts.groupAllowed) return true;
+    return this.opts.groupAllowed(decodeURIComponent(match[1]!));
+  }
+
   /** GET 请求。`request()` 只处理带 body 的方法，读接口单独走这条。 */
-  private async getJson<T = Record<string, unknown>>(path: string): Promise<T | undefined> {
+  private async getJson<T = Record<string, unknown>>(path: string, nonMemberResult?: T): Promise<T | undefined> {
+    if (!(await this.groupPathAllowed(path))) return undefined;
     try {
       const auth = await this.opts.tokens.authHeader();
       const res = await fetchWithTimeout(`${this.apiBase}${path}`, {
@@ -856,6 +954,15 @@ export class OfficialSender {
       const text = await res.text();
       if (!res.ok) {
         log.official.warn(`GET ${path} 失败`, { status: res.status, body: text.slice(0, 200) });
+        // bot_state 实测以 11293 表示非群成员；这是明确退群，不能按网络故障保留旧状态。
+        if (nonMemberResult !== undefined && res.status >= 400 && res.status < 500) {
+          try {
+            const error = JSON.parse(text) as { code?: number; err_code?: number };
+            if ([error.code, error.err_code].some((code) => code === 11293 || code === 40034101)) {
+              return nonMemberResult;
+            }
+          } catch { /* 非 JSON 错误不提供成员关系证据 */ }
+        }
         return undefined;
       }
       return JSON.parse(text) as T;
@@ -863,6 +970,114 @@ export class OfficialSender {
       log.official.warn(`GET ${path} 异常`, { error: (e as Error).message });
       return undefined;
     }
+  }
+
+  // ─────────────────── 指令面板（官方 /v2/panels） ───────────────────
+  //
+  // 用户在输入框敲 `/` 时弹出的那个列表，就是这组接口做出来的。
+  // 三条硬限制决定了它怎么用：**一个机器人最多 20 个面板、一个面板最多 20 个
+  // 元素、name 最多 14 字符（约 7 个汉字）**；而 name 就是「点一下填进输入框的
+  // 那句话」，所以它必须是一条真能跑的指令，不能是给人看的标题。
+
+  /** 通用 JSON 调用。面板那套接口要 PUT / DELETE，而 postJson 只认 POST。 */
+  private async jsonCall<T = Record<string, unknown>>(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    body?: unknown
+  ): Promise<{ ok: boolean; data?: T; error?: string }> {
+    if (!(await this.groupPathAllowed(path))) return { ok: false, error: GROUP_INACTIVE };
+    try {
+      const auth = await this.opts.tokens.authHeader();
+      const res = await fetchWithTimeout(this.apiBase + path, {
+        retries: 1,
+        timeoutMs: 15_000,
+        method,
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        log.official.warn(`${method} ${path} → HTTP ${res.status}`, { body: text.slice(0, 300) });
+        return { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
+      }
+      if (!text) return { ok: true };
+      let data: T;
+      try {
+        data = JSON.parse(text) as T;
+      } catch {
+        return { ok: false, error: `响应不是 JSON: ${text.slice(0, 200)}` };
+      }
+      const result = data as { code?: number | string; err_code?: number | string; message?: string } | null;
+      const code = [result?.code, result?.err_code].find((value) => value !== undefined && Number(value) !== 0);
+      if (code !== undefined) {
+        return { ok: false, error: `业务错误 ${code}: ${result?.message ?? text.slice(0, 200)}` };
+      }
+      return { ok: true, data };
+    } catch (e) {
+      const msg = (e as Error).message;
+      log.official.warn(`${method} ${path} 异常`, { error: msg });
+      return { ok: false, error: msg };
+    }
+  }
+
+  /** 列出已有的指令面板。 */
+  async listCommandPanels(scope: 'group' | 'c2c' | 'channel' | 'dm' = 'group'): Promise<
+    Array<{
+      panel_id: string;
+      scope?: string;
+      target_type?: string;
+      panel?: { items?: CommandPanelItem[]; remark?: string; version?: number };
+    }>
+  > {
+    // 必须带 scope：不带就是 400 30011「生效场景不合法」（实测）。
+    const r = await this.jsonCall<{ records?: unknown; panels?: unknown }>(
+      'GET',
+      `/v2/panels?scope=${encodeURIComponent(scope)}`
+    );
+    if (!r.ok || !r.data) return [];
+    // 官方线上返回 records；兼容旧接口示例中的 panels。
+    const list = r.data.records ?? r.data.panels;
+    return Array.isArray(list) ? (list as never[]) : [];
+  }
+
+  /** 建一个面板。成功返回 `panel_id`。 */
+  async createCommandPanel(opts: {
+    scope: 'group' | 'c2c' | 'channel' | 'dm';
+    targetType: 'all' | 'specific';
+    groupOpenids?: string[];
+    items: CommandPanelItem[];
+    remark?: string;
+  }): Promise<{ ok: boolean; panelId?: string; error?: string }> {
+    const body: Record<string, unknown> = {
+      scope: opts.scope,
+      target_type: opts.targetType,
+      panel: { items: opts.items, remark: opts.remark ?? '' },
+    };
+    if (opts.targetType === 'specific' && opts.groupOpenids?.length) {
+      body.group_openids = opts.groupOpenids.slice(0, 20);
+    }
+    const r = await this.jsonCall<{ panel_id?: string }>('POST', '/v2/panels', body);
+    if (!r.ok) return { ok: false, error: r.error };
+    if (!r.data?.panel_id) return { ok: false, error: '创建指令面板响应缺少 panel_id' };
+    return { ok: true, panelId: r.data.panel_id };
+  }
+
+  /** 整份替换一个面板的元素。 */
+  async updateCommandPanel(
+    panelId: string,
+    items: CommandPanelItem[],
+    remark?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const body: Record<string, unknown> = { panel: { items } };
+    if (remark !== undefined) (body.panel as Record<string, unknown>).remark = remark;
+    const r = await this.jsonCall('PUT', `/v2/panels/${encodeURIComponent(panelId)}`, body);
+    return { ok: r.ok, error: r.error };
+  }
+
+  /** 删掉一个面板。 */
+  async deleteCommandPanel(panelId: string): Promise<{ ok: boolean; error?: string }> {
+    const r = await this.jsonCall('DELETE', `/v2/panels/${encodeURIComponent(panelId)}`);
+    return { ok: r.ok, error: r.error };
   }
 
   /**
@@ -921,6 +1136,24 @@ export class OfficialSender {
     return next;
   }
 
+  /** 同步预占后再开始异步 I/O；各关系可并发，不持有 Bot 全局网络锁。 */
+  private async withReservation(
+    relation: string,
+    isPassive: boolean,
+    send: () => Promise<SendResult>
+  ): Promise<SendResult> {
+    const reservation = this.limiter.reserve(relation, isPassive);
+    if (!reservation.allowed) return { ok: false, error: reservation.reason ?? '配额不足' };
+    try {
+      const result = await send();
+      if (result.ok) reservation.commit();
+      return result;
+    } finally {
+      // commit/release 都幂等，成功提交后 finally 不会退回已使用额度。
+      reservation.release();
+    }
+  }
+
   private async post(
     path: string,
     body: unknown,
@@ -955,6 +1188,7 @@ export class OfficialSender {
     path: string,
     body: unknown
   ): Promise<T | undefined> {
+    if (!(await this.groupPathAllowed(path))) return undefined;
     const auth = await this.opts.tokens.authHeader();
     let res: Response;
     try {
@@ -983,12 +1217,74 @@ export class OfficialSender {
     }
   }
 
+
+  // ── 群管理三条腿 ────────────────────────────────────────
+  //
+  // 撤回、禁言、踢人这三件事**官方机器人自己就能做**，不需要真实账号兜底：
+  // 撤回（管理员可撤普通群成员的消息，限 2 分钟内）、禁言（限 30 天）、
+  // 批量移除（单次 ≤20 个）。以前框架把它们全当账号级动作推给 OneBot，
+  // 协议端一掉线这三项就全哑了，这是设计错的。
+  //
+  // 三处都用 openid，不是 QQ 号——号码在官方侧根本不存在，而插件拿到的
+  // UnifiedMessage 里本来就带了 groupOpenid / userOpenid。
+
+  /** 撤回群消息。失败码有明确语义，调用方可据此决定要不要换另一条腿。 */
+  async recallGroupMsg(groupOpenid: string, messageId: string): Promise<SendResult> {
+    if (!groupOpenid || !messageId) {
+      return { ok: false, error: '撤回缺参数：需要 group_openid 和 message_id' };
+    }
+    return this.request('DELETE', `/v2/groups/${groupOpenid}/messages/${messageId}`);
+  }
+
+  /**
+   * 禁言群成员。
+   *
+   * 平台要 **member_openid** 和**绝对到期时间**，不是 QQ 号和「禁几分钟」。
+   * 换算放这里，插件只该说「禁 10 分钟」这种业务话。seconds=0 是立即解除。
+   */
+  async muteMember(
+    groupOpenid: string,
+    memberOpenid: string,
+    seconds: number
+  ): Promise<SendResult> {
+    if (!groupOpenid || !memberOpenid) {
+      return { ok: false, error: '禁言缺参数：需要 group_openid 和 member_openid' };
+    }
+    const sec = Math.max(0, Math.floor(seconds));
+    const body =
+      sec === 0
+        ? { members: [{ op: 'del', member_openid: memberOpenid, mute_expire_at: '' }] }
+        : {
+            members: [
+              {
+                op: 'add',
+                member_openid: memberOpenid,
+                // 平台上限 30 天，超了会被拒，先夹住
+                mute_expire_at: rfc3339(new Date(Date.now() + Math.min(sec, 30 * 86400) * 1000)),
+              },
+            ],
+          };
+    return this.request('POST', `/v2/groups/${groupOpenid}/restrict_chat_setting`, body);
+  }
+
+  /** 批量移除群成员（踢人）。需要群主在管理端给机器人打开「移除群成员」。 */
+  async removeMembers(groupOpenid: string, memberOpenids: string[]): Promise<SendResult> {
+    const ids = memberOpenids.filter(Boolean).slice(0, 20);
+    if (!groupOpenid || ids.length === 0) {
+      return { ok: false, error: '踢人缺参数：需要 group_openid 和 member_openid' };
+    }
+    return this.request('POST', `/v2/groups/${groupOpenid}/batch_remove_members`, {
+      member_openids: ids,
+    });
+  }
+
   private async request(
     method: string,
     path: string,
     body?: unknown,
     retriable = true
   ): Promise<SendResult> {
+    if (!(await this.groupPathAllowed(path))) return { ok: false, error: GROUP_INACTIVE };
     const url = this.apiBase + path;
     const auth = await this.opts.tokens.authHeader();
     let res: Response;

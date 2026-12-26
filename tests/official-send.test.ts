@@ -168,3 +168,70 @@ test('被动回复网络层失败：重试 1 次（msg_id 联合防重，重发�
     await h.close();
   }
 });
+
+
+test('bot_state 明确非群成员会撤销旧在群状态，服务故障保留原状态', async () => {
+  const { GroupAccess } = await import('../src/route/group-access.ts');
+  for (const scenario of [
+    { status: 400, body: { code: 11293, message: '鉴权失败，机器人非群成员' }, allowed: false },
+    { status: 400, body: { code: 40034101, message: '机器人非群成员' }, allowed: false },
+    { status: 503, body: { code: 11293, message: '服务故障' }, allowed: true },
+    { status: 401, body: { code: 11244, message: 'token 失效' }, allowed: true },
+  ]) {
+    const h = await startServer((_n, res) => {
+      res.writeHead(scenario.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(scenario.body));
+    });
+    try {
+      const sender = makeSender(h.apiBase);
+      const access = new GroupAccess(fakeMapping, async (openid) => {
+        const state = await sender.getBotState(openid);
+        return state ? Boolean(state.memberOpenid) : undefined;
+      });
+      access.observe(GROUP_OPENID, true);
+      (access as any).states.get(GROUP_OPENID).expires = 0;
+      assert.equal(await access.allows(GROUP_ID), scenario.allowed, JSON.stringify(scenario));
+    } finally { await h.close(); }
+  }
+});
+
+
+test('指令面板 HTTP 200 的业务错误必须返回失败并保留原因', async () => {
+  const h = await startServer((_n, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 30013, err_code: 40030013, message: '面板元素名称不能超过 14 个字符' }));
+  });
+  try {
+    const sender = makeSender(h.apiBase);
+    const r = await sender.createCommandPanel({ scope: 'group', targetType: 'all', items: [{ type: 'command', name: '设置' }] });
+    assert.equal(r.ok, false);
+    assert.match(r.error!, /30013.*面板元素名称/);
+    const updated = await sender.updateCommandPanel('p_test', [{ type: 'command', name: '设置' }]);
+    assert.equal(updated.ok, false);
+  } finally { await h.close(); }
+});
+
+test('指令面板非 JSON 和缺 panel_id 的响应不能报告注册成功', async () => {
+  for (const body of ['<html>Bad Gateway</html>', '{}']) {
+    const h = await startServer((_n, res) => { res.writeHead(200); res.end(body); });
+    try {
+      const r = await makeSender(h.apiBase).createCommandPanel({ scope: 'group', targetType: 'all', items: [{ type: 'command', name: '设置' }] });
+      assert.equal(r.ok, false, body);
+      assert.ok(r.error);
+    } finally { await h.close(); }
+  }
+});
+
+
+test('官方指令面板列表从实测 records 字段返回已注册面板', async () => {
+  const h = await startServer((_n, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ records: [{ panel_id: 'p_registered', scope: 'group', target_type: 'specific', panel: { items: [{ type: 'command', name: '设置' }] } }], is_end: true }));
+  });
+  try {
+    const panels = await makeSender(h.apiBase).listCommandPanels('group');
+    assert.equal(panels.length, 1);
+    assert.equal(panels[0].panel_id, 'p_registered');
+    assert.equal(panels[0].panel?.items?.[0].name, '设置');
+  } finally { await h.close(); }
+});

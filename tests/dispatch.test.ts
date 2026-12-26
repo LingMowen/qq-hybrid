@@ -112,7 +112,9 @@ test('官方成功就只用官方，不碰 OneBot', async () => {
 test('官方报频控就回退到 OneBot，且标明 via', async () => {
   const sender = makeSender([{ ok: false, error: 'HTTP 429: 40034100 超过频控限制' }]);
   const bot = makeOnebot();
-  const d = new MessageDispatcher({ sender: sender as never, onebot: bot as never, mapping: makeMapping() });
+  const d = new MessageDispatcher({
+    sender: sender as never, onebot: bot as never, mapping: makeMapping(), fallbackEnabled: true,
+  });
 
   const r = await d.sendGroup('123', 'hi');
   assert.equal(r.ok, true);
@@ -139,7 +141,9 @@ test('额度见底时即使失败原因不明也回退', async () => {
   // remaining=0，shouldFallback 会说 false（没错误码），但 lowQuota 该压过它
   const sender = makeSender([{ ok: false, error: '未知异常' }], 0);
   const bot = makeOnebot();
-  const d = new MessageDispatcher({ sender: sender as never, onebot: bot as never, mapping: makeMapping() });
+  const d = new MessageDispatcher({
+    sender: sender as never, onebot: bot as never, mapping: makeMapping(), fallbackEnabled: true,
+  });
 
   const r = await d.sendGroup('123', 'hi');
   assert.equal(r.ok, true);
@@ -161,7 +165,9 @@ test('关掉回退就只用官方通道', async () => {
 test('两条路都失败时错误里两条都写清楚', async () => {
   const sender = makeSender([{ ok: false, error: '40034100 频控' }]);
   const bot = makeOnebot('throw');
-  const d = new MessageDispatcher({ sender: sender as never, onebot: bot as never, mapping: makeMapping() });
+  const d = new MessageDispatcher({
+    sender: sender as never, onebot: bot as never, mapping: makeMapping(), fallbackEnabled: true,
+  });
 
   const r = await d.sendGroup('123', 'hi');
   assert.equal(r.ok, false);
@@ -172,7 +178,9 @@ test('两条路都失败时错误里两条都写清楚', async () => {
 test('映射缺失会回退，因为 OneBot 只要有群号', async () => {
   const sender = makeSender([{ ok: false, rejectedByMapping: true, error: '群 123 无映射' }]);
   const bot = makeOnebot();
-  const d = new MessageDispatcher({ sender: sender as never, onebot: bot as never, mapping: makeMapping() });
+  const d = new MessageDispatcher({
+    sender: sender as never, onebot: bot as never, mapping: makeMapping(), fallbackEnabled: true,
+  });
 
   const r = await d.sendGroup('123', 'hi');
   assert.equal(r.ok, true);
@@ -185,7 +193,7 @@ test('私聊有映射时能回退到 QQ 号', async () => {
   const sender = makeSender([{ ok: false, error: '40034105 无主动消息权限' }]);
   const bot = makeOnebot();
   const d = new MessageDispatcher({
-    sender: sender as never, onebot: bot as never, mapping: makeMapping({ user_id: '999' }),
+    sender: sender as never, onebot: bot as never, mapping: makeMapping({ user_id: '999' }), fallbackEnabled: true,
   });
 
   const r = await d.sendPrivate('OPENID_X', 'hi');
@@ -197,10 +205,23 @@ test('私聊有映射时能回退到 QQ 号', async () => {
 test('私聊没有映射就不回退，并说明原因', async () => {
   const sender = makeSender([{ ok: false, error: '40034105 无主动消息权限' }]);
   const bot = makeOnebot();
-  const d = new MessageDispatcher({ sender: sender as never, onebot: bot as never, mapping: makeMapping(undefined) });
+  const d = new MessageDispatcher({
+    sender: sender as never, onebot: bot as never, mapping: makeMapping(undefined), fallbackEnabled: true,
+  });
 
   const r = await d.sendPrivate('OPENID_X', 'hi');
   assert.equal(r.ok, false);
   assert.equal(bot.calls.length, 0, '不知道该发给谁，不能瞎发');
   assert.ok(String(r.error).includes('无法回退'), '要说明是因为没映射');
+});
+
+test('默认不开回退：官方失败就失败，不顶用户的 QQ 号发言', async () => {
+  const sender = makeSender([{ ok: false, error: '40034100' }]);
+  const bot = makeOnebot();
+  const d = new MessageDispatcher({ sender: sender as never, onebot: bot as never, mapping: makeMapping() });
+
+  const r = await d.sendGroup('123', 'hi');
+  assert.equal(r.ok, false);
+  assert.equal(r.via, 'official');
+  assert.equal(bot.calls.length, 0, '默认不能拿用户自己的号发言');
 });

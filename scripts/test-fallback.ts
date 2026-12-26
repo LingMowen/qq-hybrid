@@ -149,7 +149,9 @@ function makeCtx(opts: {
     sender: opts.official,
     onebot: opts.onebot,
     mapping: opts.mapping,
-    fallbackEnabled: opts.fallbackEnabled,
+    // 这个脚本演的就是「回退会怎样」，所以缺省按开处理；
+    // 第七段显式传 false 验证关闭行为。
+    fallbackEnabled: opts.fallbackEnabled ?? true,
   });
   return createContext({
     name: 'test',
