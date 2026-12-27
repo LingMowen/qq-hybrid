@@ -105,6 +105,37 @@ const mainSchema = [
   { key: 'allowSend', label: '允许真实账号发言', type: 'boolean', default: false },
 ];
 const mainOwn = {};
+// 成员按固定规则生成，群名片和身份挑几个特别的。
+const NAMES = ['海盐汽水', '半糖去冰', '山间听雨', '阿岚', '今天写完了吗', '云朵收藏家', '小满', '南风知意', '一只橘猫', '夜跑的人', '白日梦', '慢慢来'];
+const roster = {};
+function rosterOf(g) {
+  return (roster[g] ??= [
+    { qq: '100000000001', nickname: '群主本人', card: '', title: '', role: 'owner', joinedAt: ago(24 * 900), lastSentAt: ago(3), mutedUntil: 0 },
+    { qq: '100000000007', nickname: '接待员小七', card: '', title: '', role: 'admin', joinedAt: ago(24 * 400), lastSentAt: ago(1), mutedUntil: 0, isSelf: true },
+    { qq: '100000000088', nickname: '小助手', card: '值班', title: '', role: 'admin', joinedAt: ago(24 * 380), lastSentAt: ago(9), mutedUntil: 0 },
+    ...(members[g] ?? []).filter((m) => m.qq && m.nickname && m.role === 'member').map((m) => ({ qq: m.qq, nickname: m.nickname, card: m.card, title: '', role: 'member', joinedAt: m.joinedAt, lastSentAt: m.lastAt, mutedUntil: m.score < 50 ? Date.now() + 18 * 60000 : 0 })),
+    ...Array.from({ length: 70 }, (_, i) => ({ qq: String(100000001000 + i * 7), nickname: NAMES[i % NAMES.length] + (i < NAMES.length ? '' : Math.floor(i / NAMES.length) + 1), card: i % 9 === 4 ? '新人' + i : '', title: i === 5 ? '老朋友' : '', role: 'member', joinedAt: ago(24 * (5 + i * 11)), lastSentAt: i % 13 === 6 ? null : ago(2 + i * 5), mutedUntil: 0 })),
+  ]);
+}
+const panels = {
+  'group-admin': { summary: '入群欢迎和群事件提醒', groups: [
+    { name: '自动动作', items: [{ label: '入群欢迎', say: '群管 开关 欢迎', active: true }, { label: '退群提醒', say: '群管 开关 退群提醒', active: false }, { label: '改名提醒', say: '群管 开关 改名提醒', active: false }] },
+    { name: '查询', items: [{ label: '今日统计', say: '群管 统计' }, { label: '操作记录', say: '群管 记录' }] }] },
+  'version-monitor': { summary: '有新版本时在群里通知', groups: [
+    { name: '通知样式', items: [{ label: '图片', say: '版本设置 图片', active: true }, { label: '文字', say: '版本设置 文字', active: false }] },
+    { name: '通知范围', items: [{ label: '提醒全体', say: '版本设置 全体', active: false, owner: true }] }] },
+};
+const panelState = {};
+const panelOf = (g) => (panelState[g] ??= structuredClone(panels));
+const panelRows = (g) => Object.entries(panelOf(g)).filter(([id]) => plugins.find((p) => p.id === id).state === 'running')
+  .map(([id, p]) => ({ id, name: plugins.find((x) => x.id === id).name, summary: p.summary, groups: p.groups.map((x) => ({ name: x.name, items: x.items.map((i) => ({ label: i.label, say: i.say, active: i.active ?? null, allowed: !i.owner || session.role === 'botAdmin' })) })) }));
+const inGroup = (g) => { const x = groups.find((i) => i.id === g); if (!x?.bound || !x.bot) fail('官方机器人不在这个群里，功能已暂停'); return x; };
+let startedAt = ago(31), pendingRestart = false, offlineUntil = 0;
+const LOGS = [
+  ['info', 'core', '状态 {"onebot":"connected","official":"ready"}'], ['info', 'plugin', '已加载 word-filter（违禁词）'], ['info', '违禁词', '违禁词命中 档 block 规则 ad.relay'], ['error', 'plugin', 'self-check: 加载入口失败'],
+  ['info', 'acct', '群 900000000379 禁言成功'], ['warn', 'off', 'WS 断开 (code=1006)，5 秒后重连'], ['info', 'off', 'RESUMED，会话已恢复'], ['info', 'hot', 'version-monitor: 已热重载'], ['warn', 'send', '群 900000000840 不在群，已拒绝发送'], ['info', 'ob', '已连接'],
+];
+const logLines = Array.from({ length: 90 }, (_, i) => { const [level, scope, text] = LOGS[i % LOGS.length]; const d = new Date(min(i * 3 + 1)); return { id: 'n' + i, time: d.toTimeString().slice(0, 8), level, scope, text }; });
 let admins = [{ qq: '100000000001', nickname: '群主本人' }, { qq: '100000000088', nickname: '小助手' }];
 const binding = {};
 
@@ -150,6 +181,64 @@ export const api = {
     members[g] = [];
     note('绑定群', x.name);
     return wait(x);
+  },
+  async groupMembers(g, { q, filter, before }) {
+    inGroup(g);
+    const word = q?.toLowerCase();
+    const all = rosterOf(g).filter((m) => (!word || [m.qq, m.nickname, m.card].some((x) => x?.toLowerCase().includes(word)))
+      && (!filter || (filter === 'admin' ? m.role !== 'member' : m.mutedUntil > Date.now())));
+    const from = Number(before ?? 0);
+    return wait({ self: rosterOf(g).find((m) => m.isSelf).role, total: all.length, rows: all.slice(from, from + 30), next: from + 30 < all.length ? String(from + 30) : null });
+  },
+  async manageMember(g, qq, { action, minutes, text, reject }) {
+    const x = inGroup(g);
+    const m = rosterOf(g).find((i) => i.qq === qq) ?? fail('这个人已经不在群里了');
+    if (m.role !== 'member') fail('真实账号的群内身份不够，不能管理对方', 403);
+    if (action === 'mute') m.mutedUntil = Date.now() + minutes * 60000;
+    if (action === 'unmute') m.mutedUntil = 0;
+    if (action === 'card') m.card = text;
+    if (action === 'title') fail('只有群主能设头衔', 403);
+    if (action === 'kick') roster[g] = roster[g].filter((i) => i !== m);
+    note({ mute: '禁言成员', unmute: '解除禁言', card: '改群名片', kick: '移出成员' }[action], x.name, [qq, minutes && `${minutes} 分钟`, text, reject && '拒绝再次申请'].filter(Boolean).join('，'));
+    return wait(action === 'kick' ? {} : m);
+  },
+  async muteAll(g, on) {
+    note(on ? '全体禁言' : '解除全体禁言', inGroup(g).name);
+    return wait({});
+  },
+  async sendMessage(g, text) {
+    const x = inGroup(g);
+    if (x.level === 'L2') fail('群主关掉了「机器人主动发言」，只能回复群友的消息');
+    note('发群消息', x.name, `${text.length} 字`);
+    return wait({});
+  },
+  groupPlugins: async (g) => wait(panelRows(inGroup(g).id)),
+  async runPlugin(g, id, say) {
+    const x = inGroup(g);
+    for (const row of panelOf(g)[id]?.groups ?? []) {
+      const item = row.items.find((i) => i.say === say);
+      if (!item) continue;
+      if (row.name === '通知样式') row.items.forEach((i) => (i.active = i === item));
+      else if (item.active !== undefined) item.active = !item.active;
+      note('执行插件指令', x.name, say);
+      return wait(panelRows(g));
+    }
+    return fail('插件没有声明这条指令');
+  },
+  async logs({ level, q, before }) {
+    boss();
+    const all = logLines.filter((x) => (!level || x.level === 'error' || (level === 'warn' && x.level === 'warn')) && (!q || x.text.toLowerCase().includes(q.toLowerCase())));
+    const from = Number(before ?? 0);
+    return wait({ available: true, rows: all.slice(from, from + 40), next: from + 40 < all.length ? String(from + 40) : null });
+  },
+  runtime: () => wait({ online: Date.now() > offlineUntil, startedAt, canRestart: true, pendingRestart }),
+  async restart() {
+    boss();
+    note('重启机器人', '机器人');
+    offlineUntil = Date.now() + 4000;
+    startedAt = offlineUntil;
+    pendingRestart = false;
+    return wait({});
   },
   requests: () => wait(requests),
   async review(id, approve, reason) {
@@ -218,6 +307,7 @@ export const api = {
   async saveSettings(patch) {
     boss();
     merge(mainOwn, patch);
+    pendingRestart = true;
     note('修改机器人设置', '机器人', labelOf(mainSchema, patch));
     return api.settings();
   },
@@ -226,6 +316,7 @@ export const api = {
     boss();
     if (admins.some((a) => a.qq === qq)) fail('这个人已经是机器人管理员了');
     admins = [...admins, { qq, nickname: null }];
+    pendingRestart = true;
     note('添加机器人管理员', qq);
     return wait(admins);
   },
@@ -233,6 +324,7 @@ export const api = {
     boss();
     if (admins.length === 1) fail('至少要留一位机器人管理员');
     admins = admins.filter((a) => a.qq !== qq);
+    pendingRestart = true;
     note('移除机器人管理员', qq);
     return wait(admins);
   },

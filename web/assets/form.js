@@ -99,7 +99,7 @@ export function field(d, k, [name, hint, unit], opt) {
   return h('p', { className: 'note' }, it.description ?? it.label); // text / html 都按纯文字显示
 }
 /** save(patch) 返回新的 data；confirm() 返回 false 表示用户取消。 */
-export function saveBar(d, { save, confirm = async () => true, done = '已保存' }) {
+export function saveBar(d, { save, confirm = async () => true, done = '已保存', after }) {
   const text = h('span', {});
   let saving = false;
   const button = h('button', { className: 'btn light', onclick: async () => {
@@ -116,6 +116,7 @@ export function saveBar(d, { save, confirm = async () => true, done = '已保存
       toast(done);
     }
     d.refresh();
+    if (next && !d.count) after?.();
   } }, '保存修改');
   const bar = h('div', { className: 'savebar' }, text, h('button', { className: 'btn ghost', onclick: () => ((d.changes = {}), d.refresh()) }, '放弃'), button);
   d.track(() => {

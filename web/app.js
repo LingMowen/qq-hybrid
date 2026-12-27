@@ -3,7 +3,7 @@ import { filter } from './assets/pages/filter.js';
 import { groups, requests } from './assets/pages/groups.js';
 import { home } from './assets/pages/home.js';
 import { plugins } from './assets/pages/plugins.js';
-import { audit, settings } from './assets/pages/system.js';
+import { records, settings } from './assets/pages/system.js';
 import { ask, attempt, h, svg, whenExpired } from './assets/ui.js';
 
 const PAGES = {
@@ -12,7 +12,7 @@ const PAGES = {
   requests: ['入群申请', requests],
   filter: ['违禁词', filter],
   plugins: ['插件', plugins],
-  audit: ['操作记录', audit],
+  records: ['记录', records],
   settings: ['设置', settings],
 };
 const root = document.getElementById('root');

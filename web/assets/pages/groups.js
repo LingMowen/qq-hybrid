@@ -1,10 +1,13 @@
 import { api } from '../api.js';
+import { group } from './group.js';
 import { attempt, ask, busy, copy, dialog, empty, h, heading, num, toast } from '../ui.js';
 
 const HEARS = { L1: '能看到全部消息', L2: '只能看到 @ 它的消息', L3: '收不到消息' };
 
-export async function groups({ go, user, refresh }) {
+export async function groups(ctx) {
+  const { go, user, path, refresh } = ctx;
   const list = await api.groups();
+  if (path[1]) return group(ctx, list);
   const boss = user.role === 'botAdmin';
   const mark = (on, cls, yes, no) => h('span', { className: `lamp ${on ? cls : 'none'}` }, on ? yes : no);
   return h('div', { className: 'page' },
@@ -17,7 +20,7 @@ export async function groups({ go, user, refresh }) {
         h('td', { 'data-label': '官方机器人' }, g.bot === null ? h('span', { className: 'hint' }, '绑定后才知道') : mark(g.bot, 'teal', '在群里', '不在'),
           g.bot === false ? h('div', { className: 'hint' }, '这个群的功能已暂停') : g.bound && g.level && h('div', { className: 'hint' }, HEARS[g.level])),
         h('td', { 'data-label': '人数' }, g.members ? num(g.members) : '不清楚'),
-        h('td', {}, g.bound ? h('button', { className: 'link', onclick: () => go(`filter/rules/${g.id}`) }, '违禁词设置')
+        h('td', {}, g.bound ? h('button', { className: 'btn small', 'aria-label': `管理 ${g.name}`, onclick: () => go(`groups/${g.id}`) }, '管理')
           : boss ? h('button', { className: 'btn small primary', onclick: () => bind(g, refresh) }, '绑定') : h('span', { className: 'hint' }, '等机器人管理员绑定'))))))
       : empty('还没有群', '把真实账号和官方机器人都拉进同一个群，这里就会出现。'));
 }

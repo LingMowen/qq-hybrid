@@ -202,6 +202,25 @@ meter { width: calc(100% - 3.4em); height: 10px; vertical-align: middle; appeara
 meter::-webkit-meter-bar { height: 10px; background: #e3e8f6; border: 0; border-radius: 5px; } meter::-webkit-meter-optimum-value { background: var(--blue); } meter::-moz-meter-bar { background: var(--blue); }
 .low .score .n { color: var(--red); } .low meter::-webkit-meter-optimum-value { background: var(--red); } .low meter::-moz-meter-bar { background: var(--red); }
 
+/* 单个群 */
+.choices { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+.btn.warnish { color: var(--red); }
+.sections section { margin-top: 36px; }
+.deck { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 16px; align-items: baseline; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.keys { display: flex; flex-wrap: wrap; gap: 8px; }
+.key { min-height: 38px; padding: 0 16px; border: 1.5px solid var(--edge); border-radius: 8px; background: #fff; }
+.key:hover:enabled { border-color: var(--blue); }
+.key[aria-pressed=true] { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 700; }
+.compose { max-width: 640px; } .compose label { display: block; margin: 16px 0 6px; font-weight: 700; }
+textarea { width: 100%; padding: 12px; border: 1.5px solid var(--edge); border-radius: 8px; font: inherit; color: inherit; resize: vertical; }
+.row.between { justify-content: space-between; margin-top: 10px; }
+
+/* 运行日志 */
+.logs { border-top: 1px solid var(--line); }
+.line { display: grid; grid-template-columns: 5.2em 3.6em 6em minmax(0, 1fr); gap: 12px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 15px; }
+.line time { color: var(--soft); } .line p { overflow-wrap: anywhere; } .line .tag { justify-self: start; }
+.line.warn .tag { background: var(--amber-bg); color: var(--amber); } .line.error .tag { background: var(--red-bg); color: var(--red); }
+
 /* 按天排列的记录 */
 .journal h2 { margin: 32px 0 4px; }
 .journal + .btn { margin-top: 24px; }
@@ -272,6 +291,7 @@ dl { display: grid; grid-template-columns: 5em 1fr; gap: 6px 12px; margin: 12px 
   .field { gap: 14px; } .field .text { width: 50%; } .savebar { bottom: 82px; border-radius: 18px; }
   .inline .row { flex-wrap: wrap; } .inline .row input { flex-basis: 100%; } .admins + .inline .row input { flex-basis: 0; } .inline select { flex: 1; }
   .dock { height: 520px; }
+  .deck { grid-template-columns: 1fr; gap: 8px; } .line { grid-template-columns: auto auto 1fr; gap: 4px 10px; } .line p { grid-column: 1 / -1; } .tools .btn { flex: 1; padding: 0 8px; }
   #toast { bottom: 88px; }
   .login { grid-template-columns: 1fr; grid-template-rows: 32vh 1fr; } .login-art svg { height: 32vh; }
 }
