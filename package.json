@@ -10,6 +10,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "dashboard": "node --experimental-strip-types --no-warnings scripts/dashboard.mjs",
+    "console:mock": "node scripts/console-mock.mjs",
     "start": "node --experimental-strip-types --no-warnings src/main.ts",
     "status": "node --experimental-strip-types --no-warnings src/main.ts status",
     "test": "node scripts/run-tests.mjs",

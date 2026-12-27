@@ -41,6 +41,9 @@
 ### `project/plugin-guide.md`
 插件开发指南涵盖最小可运行插件、`ctx` 速查、身份字段和调试方法。普通业务与官方专属接口使用 openid 的区别见[接口契约](./project/interface-contract.md)。
 
+### `project/console-api.md`
+网页控制台（`web/`）需要的后端接口：部署方式、安全要求、每个接口的字段和对应的框架函数。
+
 ### `project/decisions.md`
 按时间倒序的决定记录。每条写「决定了什么 + 为什么 + 代价」。改需求、换方案、放弃某条路之前先看这个，避免重复踩坑。
 
