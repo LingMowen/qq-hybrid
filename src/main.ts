@@ -103,9 +103,15 @@ async function main(): Promise<void> {
   const shutdown = async (sig: string): Promise<void> => {
     log.core.info(`收到 ${sig}，正在退出`);
     clearInterval(timer);
-    await core.stop();
+    let exitCode = 0;
+    try {
+      await core.stop();
+    } catch (e) {
+      log.core.error('停机失败', { error: (e as Error).message });
+      exitCode = 1;
+    }
     closeLog();
-    process.exit(0);
+    process.exit(exitCode);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

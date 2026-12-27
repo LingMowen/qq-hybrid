@@ -91,7 +91,7 @@ const CORRUPT_TEXT = fs.readFileSync(file, 'utf8');
 
 console.log('=== 三、连备份都失败时进入只读，绝不覆盖 ===');
 {
-  // 用一份正常文件，直接打开只读开关，验证 flush() 不会动它。
+  // 用一份正常文件，直接打开只读开关，验证写操作不会动它。
   // （损坏文件的场景在第二组，那时原文件已被改名移走，不能再用同一个路径。）
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'map-ro-'));
   const f2 = path.join(dir2, 'group-links.json');
@@ -120,7 +120,7 @@ console.log('=== 三、连备份都失败时进入只读，绝不覆盖 ===');
 
   check('只读模式下文件一字未改', before === after, { before, after });
   check('文件仍是原来那份内容', after === ORIGINAL);
-  check('内存里新增的映射仍在', s.all().length === 2, s.all().length);
+  check('只读模式不新增内存映射', s.all().length === 1, s.all().length);
   check('isReadOnly 为 true', s.isReadOnly === true);
 }
 

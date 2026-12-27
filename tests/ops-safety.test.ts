@@ -72,3 +72,37 @@ for (const scenario of ['success', 'business-failure', 'empty-group', 'close'] a
     assert(!output.join('').includes('fixture-only'));
   });
 }
+
+test('停机清理失败时关闭日志并返回非零退出码', async () => {
+  const exits: number[] = [];
+  const errors: string[] = [];
+  const signals = new Map<string, () => Promise<void>>();
+  let closed = false;
+  const context = {
+    process: {
+      argv: ['node', 'main.ts'], chdir() {},
+      on: (name: string, fn: () => Promise<void>) => signals.set(name, fn),
+      exit: (code: number) => { assert.equal(closed, true); exits.push(code); },
+    },
+    dirname: () => '.', resolve: () => '.', fileURLToPath: () => '.',
+    loadConfig: () => cfg, validateConfig: () => [], initLog() {}, closeLog: () => { closed = true; },
+    log: { core: { info() {}, error: (msg: string) => errors.push(msg) } },
+    setInterval: () => ({ unref() {} }), clearInterval() {},
+    HybridCore: class {
+      onMessage_() {}
+      async start() {}
+      async stop() { throw new Error('cleanup fixture'); }
+    },
+  };
+  const js = ts.transpileModule(
+    source('src/main.ts').replace("const { HybridCore } = await import('./core/index.ts');", ''),
+    { compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext } },
+  ).outputText.replace(/^export {};?$/gm, '');
+  await vm.runInNewContext(js, context);
+  const shutdown = signals.get('SIGTERM');
+  assert.ok(shutdown);
+  await shutdown();
+  await tick();
+  assert.deepEqual(errors, ['停机失败']);
+  assert.deepEqual(exits, [1]);
+});

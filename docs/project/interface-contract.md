@@ -48,18 +48,19 @@ plugins/<name>/
   "author": "本地",
   "description": "一句话说明这个插件干什么",
   "entry": "index.mjs",
+  "priority": 10,
   "defaults": { "任意键": "默认值" }
 }
 ```
 
-`defaults` 会和用户覆盖合并后通过 `ctx.config` 暴露。
+`defaults` 会和用户覆盖合并后通过 `ctx.config` 暴露。可选数字 `priority` 默认 0，消息与事件按降序分发，同级保持加载顺序。非有限值按 0 处理并记录警告。
 
 ### 钩子（全部可选）
 
 | 钩子 | 签名 | 时机 | 返回值含义 |
 |---|---|---|---|
 | `plugin_init` | `(ctx) => void \| Promise<void>` | 插件加载后 | 无 |
-| `plugin_cleanup` | `(ctx) => void \| Promise<void>` | 卸载/退出前 | 无 |
+| `plugin_cleanup` | `(ctx) => void \| Promise<void>` | 卸载/退出前 | 抛错后可重试，超时仍运行时保持隔离 |
 | `plugin_onmessage` | `(ctx, msg) => boolean \| void` | 收到消息 | `true` = 已处理，后续插件不再看 |
 | `plugin_onrequest` | `(ctx, req) => boolean \| void` | 收到申请 | 同上 |
 | `plugin_onnotice` | `(ctx, notice) => boolean \| void` | 收到通知 | 同上 |
@@ -68,7 +69,7 @@ plugins/<name>/
 | `plugin_settings` | `(ctx, groupId?) => PluginSettings \| undefined` | 设置菜单读取 | 菜单数据 |
 | `plugin_schedules` | `(ctx) => PluginSchedule[]` | 框架对表 | 纯计算声明，run 可异步 |
 
-事件钩子及 `plugin_settings` 均可返回 Promise。`plugin_config_schema` 是静态数组。专用事件钩子存在时不再调用该插件的 `plugin_onevent`，缺失时回落到它。只导出 cleanup 或 schedules 不满足当前加载器的可用性检查，至少提供 init、事件、settings 或 schema 中的一项。
+事件钩子及 `plugin_settings` 均可返回 Promise。`plugin_config_schema` 是静态数组。宿主写入时校验已声明键的类型、选项及数字 `min` / `max`，`null` 删除覆盖。配置试载成功后保存，失败返回 `ok: false` 并保留原设置。专用事件钩子存在时不再调用该插件的 `plugin_onevent`，缺失时回落到它。只导出 cleanup 或 schedules 不满足当前加载器的可用性检查，至少提供 init、事件、settings 或 schema 中的一项。
 
 ### ctx 的方法
 

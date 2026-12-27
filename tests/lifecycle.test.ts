@@ -131,7 +131,7 @@ test('配置删除覆盖恢复绿色配置且新版本未应用返回失败', as
   c.cfg={plugin:{config:{demo:{green:1}}}}; c.pluginOverrides={demo:{green:2}}; c.pluginUserConfig={demo:{green:2}}; c.plugins=[plugin('demo',{})];
   c.hotReload={reloadOne:async()=>({status:'restored',error:'fixture'})};
   const result=await c.applyPluginConfig('demo',{green:null});
-  assert.equal(result.ok,false); assert.equal(result.reloaded,false); assert.equal(c.pluginUserConfig.demo.green,1);
+  assert.equal(result.ok,false); assert.equal(result.reloaded,false); assert.equal(c.pluginUserConfig.demo.green,2);
   assert.equal(fs.existsSync(path.join(root,'demo.json')),false);
 });
 
@@ -202,4 +202,16 @@ test('核心映射接口只转发签发候选和人工确认，不自动发送',
   assert.equal(c.pendingMappingChallenges(),candidate);
   assert.deepEqual(c.confirmMapping({group_id:'1',group_openid:'G'}),{ok:false,reason:'冲突'});
   assert.deepEqual(seen,[['1',100],[{group_id:'1',group_openid:'G'},{}]]);
+});
+
+test('core.stop 在关闭通道后报告两次清理仍失败的插件', async () => {
+  const c = coreFixture();
+  let attempts = 0;
+  const closed: string[] = [];
+  c.plugins = [plugin('broken', {plugin_cleanup: () => { attempts++; throw new Error('fixture'); }})];
+  c.onebot.close = () => closed.push('onebot');
+  c.official.close = () => closed.push('official');
+  await assert.rejects(c.stop(), /broken/);
+  assert.equal(attempts, 2);
+  assert.deepEqual(closed, ['onebot', 'official']);
 });
