@@ -33,7 +33,7 @@ export async function plugin_onmessage(ctx, msg) {
 ## 二、目录放哪、什么时候加载
 
 - 在 `plugin.dir`（默认 `plugins/`）下一个子目录放一个插件。以 `.` 或 `_` 开头的目录会被跳过。`plugins/` 默认被 Git 忽略，部署时要另外确认文件齐全。
-- 清单可选。入口依次取 `entry`、`main`、`index.mjs`。上下文显示名依次取 `displayName`、`plugin`、`name`、目录名。
+- 清单可选。入口依次取 `entry`、`main`、`index.mjs`。上下文显示名依次取 `displayName`、`plugin`、`name`、目录名。数字 `priority` 默认是 0，消息和事件先交给优先级高的插件，同级沿用加载顺序。非有限值按 0 处理并记录警告。
 - 框架按发现顺序加载，不保证目录名字典序。消息或专用事件钩子及时返回 `true` 后，后续插件不再处理这条事件。别依赖文件名抢占指令。
 - `plugin.disabled` 中的插件仍可能导入模块并执行初始化，框架会跳过其消息、事件和定时任务。避免在模块顶层或初始化时执行审批、发送等业务动作。首次启动时，插件加载早于通道连接。
 
@@ -49,7 +49,7 @@ export async function plugin_onmessage(ctx, msg) {
 - 新版加载失败时，旧版可能重新初始化。看到 `已恢复旧版本继续运行` 才能确认恢复成功。
 - 旧实例尚未排空、清理未完成或超时的初始化仍在运行时，框架会保持隔离。等待实际操作结束并排查卡住的任务，修正后再触发加载，必要时受控重启。不要假设超时会自动取消操作或恢复旧版。
 
-让 `plugin_init` 可重复调用，`plugin_cleanup` 只回收本实例创建的资源。下面用模块变量保存定时器，避免清理到别的实例。周期业务优先用第三节的框架调度。
+让 `plugin_init` 可重复调用，`plugin_cleanup` 只回收本实例创建的资源，并能在部分清理后重试。清理抛错会释放目录锁，超时仍在运行则继续隔离。停机时框架会重试明确失败的清理一次，仍未完成就记录错误并以非零状态退出。下面用模块变量保存定时器，避免清理到别的实例。周期业务优先用第三节的框架调度。
 
 ```js
 let timer;
@@ -67,7 +67,7 @@ export function plugin_cleanup() {
 
 `ctx.config` 按键浅合并。优先级从低到高依次为清单 `defaults`、`config.json` 内的 `plugin.config[插件ID]`、`data/plugin-settings/<id>.json`。嵌套对象会整项替换。手改后两处文件需重启读取。
 
-通过 `await ctx.setPluginConfig(id, patch)` 修改覆盖项时，`null` 删除该项覆盖，`undefined` 忽略。框架先保存覆盖，再尝试只重载目标插件。同时检查 `ok`、`reloaded` 和 `error`。`reloaded: false` 可能是没有修改或重载已关。「配置已保存，但未应用」表示磁盘和当前实例可能不同，修复加载问题后再核对实际配置。
+通过 `await ctx.setPluginConfig(id, patch)` 修改覆盖项时，`null` 删除该项覆盖，`undefined` 忽略。框架按 schema 校验已声明的键，数字可用 `min` / `max` 指定上下界，单选接受一个字符串或数字，多选接受值数组。同一插件的修改串行执行，试载成功后才原子保存覆盖。失败返回 `ok: false` 并保留原设置。关闭热重载时保存成功返回 `ok: true, reloaded: false`。启用热重载时，钩子内会与重载互等的调用直接返回失败。
 
 ---
 

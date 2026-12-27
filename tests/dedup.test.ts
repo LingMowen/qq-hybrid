@@ -153,3 +153,27 @@ test('stat 反映当前条目数', () => {
   d.isDuplicate('onebot', { ...KEY, text: 'b' });
   assert.equal(d.stat().count, 2);
 });
+
+test('同人同文连发两条，双路六种到达顺序均只放行两条', () => {
+  for (const order of ['BBOO', 'BOBO', 'BOOB', 'OBBO', 'OBOB', 'OOBB']) {
+    for (const officialId of [KEY.senderId, 'UNMAPPED_OPENID']) {
+      const d = new DualPathDedup();
+      const accepted = [...order].filter(side => !d.isDuplicate(side === 'B' ? 'onebot' : 'official', {
+        ...KEY, senderId: side === 'B' ? KEY.senderId : officialId,
+      }));
+      assert.equal(accepted.length, 2, order);
+      assert.equal(d.stat().count, 0, order);
+    }
+  }
+});
+
+test('双路去重优先消费完全相同的身份，同键条目也计入容量', () => {
+  const d = new DualPathDedup({ limit: 2 });
+  assert.equal(d.isDuplicate('onebot', { ...KEY, senderId: 'OPEN' }), false);
+  assert.equal(d.isDuplicate('onebot', KEY), false);
+  assert.equal(d.stat().count, 2);
+  assert.equal(d.isDuplicate('official', KEY), true);
+  assert.equal(d.isDuplicate('official', { ...KEY, senderId: '111111' }), true);
+  for (let i = 0; i < 4; i++) d.isDuplicate('onebot', KEY);
+  assert.equal(d.stat().count, 2);
+});

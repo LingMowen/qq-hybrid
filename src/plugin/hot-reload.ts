@@ -127,6 +127,12 @@ export function computeDirSig(root: string, id: string): string {
 
 export interface ReloadResult { status: 'applied' | 'restored' | 'removed' | 'failed' | 'stopped'; error?: string; }
 
+interface ConfigChange {
+  config: Record<string, unknown>;
+  commit: () => void;
+  canReload: () => boolean;
+}
+
 export class PluginHotReloader {
   private readonly opts: HotReloadOptions;
   private readonly debounceMs: number;
@@ -285,22 +291,21 @@ export class PluginHotReloader {
     this.timers.set(id, t);
   }
 
-  /**
-   * 立刻重载一个插件。
-   *
-   * 给「改了配置马上生效」用：配置写在 config.json，插件目录一个字节都没变，
-   * 走文件监听那条路会被指纹比对直接跳过，所以必须有一个显式入口。
-   */
-  reloadOne(id: string): Promise<ReloadResult> {
-    return this.reload(id);
+  /** 配置试载等现有重载结束，避免把未提交的设置交给文件监听。 */
+  async reloadOne(id: string, change?: ConfigChange): Promise<ReloadResult> {
+    if (change) {
+      while (this.reloading.has(id)) await this.reloading.get(id);
+      if (!change.canReload()) return {status: 'failed', error: '当前插件钩子不能等待此重载'};
+    }
+    return this.reload(id, change);
   }
 
   async drain(timeoutMs?: number): Promise<boolean> {
     return !(await waitBounded(Promise.allSettled([...this.reloading.values()]), timeoutMs)).timedOut;
   }
 
-  private reload(id: string): Promise<ReloadResult> {
-    if (this.stopped) return Promise.resolve({status: 'stopped'});
+  private reload(id: string, change?: ConfigChange): Promise<ReloadResult> {
+    if (this.stopped) return Promise.resolve({status: 'stopped', error: '热重载已停止'});
     const previous = this.reloading.get(id);
     if (previous) {
       this.dirty.add(id);
@@ -312,19 +317,22 @@ export class PluginHotReloader {
       let result: ReloadResult;
       do {
         this.dirty.delete(id);
-        result = await this.doReload(id, current);
-      } while (this.dirty.delete(id) && current() && result.status !== 'failed');
+        result = await this.doReload(id, current, change);
+      } while (!change && this.dirty.delete(id) && current() && result.status !== 'failed');
       return result;
     })().catch((e): ReloadResult => {
       log.error(`${id}: 热重载失败`, {error: String(e)});
       return {status: 'failed', error: String(e)};
     });
     this.reloading.set(id, task);
-    void task.finally(() => this.reloading.delete(id));
+    void task.then(() => {
+      this.reloading.delete(id);
+      if (change && this.dirty.delete(id) && current()) void this.reload(id);
+    });
     return task;
   }
 
-  private async doReload(id: string, current: () => boolean): Promise<ReloadResult> {
+  private async doReload(id: string, current: () => boolean, change?: ConfigChange): Promise<ReloadResult> {
     const {root, plugins} = this.opts;
     const existing = plugins.find(p => p.id === id);
     // 停止新消息、事件和框架任务；cleanup 内先等待真实在途 Promise。
@@ -332,28 +340,40 @@ export class PluginHotReloader {
       pausePlugin(existing);
       if (!(await cleanupPlugin(existing))) return {status: 'failed', error: '旧实例排空或清理未完成，保持隔离'};
     }
-    if (!current()) return {status: 'stopped'};
+    if (!current()) return {status: 'stopped', error: '热重载已停止'};
     if (!fs.existsSync(path.join(root, id))) {
       const idx = plugins.findIndex(p => p.id === id);
       if (idx >= 0) plugins.splice(idx, 1);
-      return {status: 'removed'};
+      return {status: 'removed', error: '插件目录已删除'};
     }
     // 迟到 init 尚未结束时，不能恢复旧 init 或再启动新 init。
     if (pluginLoadPending(root, id)) return {status: 'failed', error: '初始化仍在运行，目录保持隔离'};
-    const next = await loadPlugin(root, id, this.opts.makeCtx,
-      (this.opts.userConfig[id] ?? {}) as Record<string, unknown>, this.opts.disabled?.() ?? [], current);
+    const config = change?.config ?? (this.opts.userConfig[id] ?? {}) as Record<string, unknown>;
+    const next = await loadPlugin(root, id, this.opts.makeCtx, config, this.opts.disabled?.() ?? [], current);
     if (!current()) {
       if (next) await cleanupPlugin(next);
-      return {status: 'stopped'};
+      return {status: 'stopped', error: '热重载已停止'};
     }
-    if (!next) {
+    let error: string | undefined;
+    if (next) {
+      try {
+        change?.commit();
+      } catch (e) {
+        error = `写设置文件失败：${(e as Error).message}`;
+        if (!(await cleanupPlugin(next))) return {status: 'failed', error: error + '，新实例清理未完成'};
+      }
+    }
+    if (!next || error) {
+      error ??= '新版本加载失败';
       if (pluginLoadPending(root, id)) return {status: 'failed', error: '初始化超时，目录保持隔离'};
       if (existing && await revivePlugin(existing, current)) {
-        log.error(`${id}: 新版本加载失败，已恢复旧版本继续运行`);
-        return {status: 'restored', error: '新版本加载失败，已恢复旧版本'};
+        log.error(`${id}: ${error}，已恢复旧版本继续运行`);
+        return {status: 'restored', error: error + '，已恢复旧版本'};
       }
-      return {status: 'failed', error: '新版本加载失败，旧实例未恢复'};
+      return {status: 'failed', error: error + '，旧实例未恢复'};
     }
+    // 初始化可能跨过一次启停操作，替换前再读最新名单。
+    next.enabled = !(this.opts.disabled?.() ?? []).includes(id);
     const idx = plugins.findIndex(p => p.id === id);
     if (idx >= 0) plugins.splice(idx, 1, next);
     else plugins.push(next);

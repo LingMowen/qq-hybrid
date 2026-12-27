@@ -107,7 +107,10 @@ export interface PluginConfigItem {
   description?: string;
   /** 默认值。plugin.json 的 defaults 更优先，这里只作兜底。 */
   default?: unknown;
-  /** select / multi-select 的可选值。 */
+  /** 数字配置的可选上下界（含端点）。 */
+  min?: number;
+  max?: number;
+  /** 单选使用一个值，多选使用数组。选项可为字符串或数字。 */
   options?: { label: string; value: string | number }[];
   /** 输入框占位提示。 */
   placeholder?: string;
@@ -198,7 +201,7 @@ export interface PluginSummary {
 export interface SetPluginConfigResult {
   ok: boolean;
   error?: string;
-  /** 是否已重载生效。false = 只写了盘，等下次启动才生效。 */
+  /** 是否已重载生效。 */
   reloaded?: boolean;
 }
 
@@ -523,9 +526,8 @@ export interface PluginContext {
   /**
    * 改某个插件的配置，并让它立刻生效。
    *
-   * 写回 config.json 的 `plugin.config[<id>]`，然后只重载那一个插件：
-   * 不动其他插件、不断两条通道的连接。写盘成功但重载失败时返回
-   * `ok:true, reloaded:false`——改动已存，重启后会生效。
+   * 先校验配置，试载成功后保存到 data/plugin-settings。失败返回 ok:false。
+   * 关闭热重载时只保存。
    */
   setPluginConfig(id: string, patch: Record<string, unknown>): Promise<SetPluginConfigResult>;
   /**

@@ -11,6 +11,7 @@
  * 插件是第三方代码，崩一个不该让整条转发链路停摆。
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -31,6 +32,7 @@ export interface PluginManifest {
   description?: string;
   entry?: string;
   main?: string;
+  priority?: number;
   /** 插件声明的默认配置，宿主会与用户配置合并。 */
   defaults?: Record<string, unknown>;
 }
@@ -89,6 +91,11 @@ async function loadPluginInner(
     }
   }
 
+  if (manifest.priority !== undefined && !Number.isFinite(manifest.priority)) {
+    log.warn(`${id}: plugin.json 的 priority 必须是有限数字，按 0 处理`);
+    manifest.priority = 0;
+  }
+
   const entryName = manifest.entry ?? manifest.main ?? 'index.mjs';
   const entryPath = path.join(dir, entryName);
   if (!fs.existsSync(entryPath)) {
@@ -134,11 +141,11 @@ async function loadPluginInner(
 
   if (!isCurrent()) return undefined;
   try {
-    await hooks.plugin_init?.(ctx);
+    await inPluginHook(undefined, () => hooks.plugin_init?.(ctx));
   } catch (e) {
     log.error(`${id}: plugin_init 抛错`, { error: (e as Error).message });
     // 初始化失败也可能已经占用了资源；目录锁保持到清理真正结束。
-    await hooks.plugin_cleanup?.(ctx);
+    await inPluginHook(undefined, () => hooks.plugin_cleanup?.(ctx));
     return undefined;
   }
 
@@ -175,9 +182,28 @@ function state(p: object): InstanceState {
 }
 export function pausePlugin(p: object): void { state(p).paused = true; }
 export function pluginAvailable(p: {enabled: boolean}): boolean { return p.enabled && !state(p).paused; }
+type HookScope = { host?: object; active: boolean; parent?: HookScope };
+const runningHook = new AsyncLocalStorage<HookScope>();
+
+async function inPluginHook<T>(host: object | undefined, run: () => T | Promise<T>): Promise<T> {
+  const scope = { host, active: true, parent: runningHook.getStore() };
+  try {
+    return await runningHook.run(scope, run);
+  } finally {
+    scope.active = false;
+  }
+}
+
+/** 重载会等待在途钩子；同一调用链不能反过来等待重载。 */
+export function pluginHookBlocksReload(target: LoadedPlugin): boolean {
+  for (let hook = runningHook.getStore(); hook; hook = hook.parent) {
+    if (hook.active && (!hook.host || hook.host === target || state(hook.host).paused)) return true;
+  }
+  return false;
+}
 export function trackPluginWork<T>(p: object, run: () => T | Promise<T>): Promise<T> {
   const s = state(p);
-  const raw = Promise.resolve().then(run);
+  const raw = Promise.resolve().then(() => inPluginHook(p, run));
   s.pending.add(raw);
   void raw.then(() => s.pending.delete(raw), () => s.pending.delete(raw));
   return raw;
@@ -193,30 +219,38 @@ export async function runPluginHook<T>(p: LoadedPlugin, what: string, run: () =>
   return r;
 }
 
-/** 返回前有截止时间，真实 cleanup 只执行一次；迟到任务结束后再清理。 */
+/** 等待超时后保留隔离，实际清理失败后允许重试。 */
 export async function cleanupPlugin(p: LoadedPlugin): Promise<boolean> {
+  return (await cleanupResult(p)) === 'cleaned';
+}
+
+async function cleanupResult(p: LoadedPlugin): Promise<'cleaned' | 'failed' | 'pending'> {
   const s = state(p);
   pausePlugin(p);
-  if (s.cleaned) return true;
+  if (s.cleaned) return 'cleaned';
   if (!s.lifecycle) {
-    s.lifecycle = (async () => {
+    const lifecycle = s.lifecycle = (async () => {
       await Promise.allSettled([...s.pending]);
-      await p.hooks.plugin_cleanup?.(p.ctx);
+      await inPluginHook(undefined, () => p.hooks.plugin_cleanup?.(p.ctx));
       s.cleaned = true;
     })();
-    if (s.rootKey) {
-      const key = s.rootKey;
-      loading.set(key, s.lifecycle);
-      void s.lifecycle.then(() => { if (loading.get(key) === s.lifecycle) loading.delete(key); }, () => {});
-    }
-    // 不在超时处释放：不能与仍在运行的 cleanup/init 交错。
-    void s.lifecycle.catch(e => log.error(`${p.id}: plugin_cleanup 抛错`, {error: String(e)}));
+    const key = s.rootKey;
+    if (key) loading.set(key, lifecycle);
+    const release = () => {
+      if (key && loading.get(key) === lifecycle) loading.delete(key);
+    };
+    void lifecycle.then(release, e => {
+      release();
+      s.lifecycle = undefined;
+      log.error(`${p.id}: plugin_cleanup 抛错`, {error: String(e)});
+    });
   }
   try {
     const r = await waitBounded(s.lifecycle);
-    if (r.timedOut) log.warn(`${p.id}: 排空/cleanup 超时，实例保持隔离`);
-    return !r.timedOut;
-  } catch { return false; }
+    if (!r.timedOut) return 'cleaned';
+    log.warn(`${p.id}: 排空/cleanup 超时，实例保持隔离`);
+    return 'pending';
+  } catch { return 'failed'; }
 }
 export async function revivePlugin(p: LoadedPlugin, isCurrent: () => boolean): Promise<boolean> {
   const s = state(p);
@@ -225,7 +259,7 @@ export async function revivePlugin(p: LoadedPlugin, isCurrent: () => boolean): P
   s.lifecycle = undefined;
   let expired = false;
   const raw = trackPluginWork(p, async () => {
-    if (isCurrent()) await p.hooks.plugin_init?.(p.ctx);
+    if (isCurrent()) await inPluginHook(undefined, () => p.hooks.plugin_init?.(p.ctx));
   });
   const settled = raw.then(async () => {
     if (expired || !isCurrent()) await cleanupPlugin(p);
@@ -293,13 +327,17 @@ const DEDICATED_HOOKS: Record<string, { hook: string; label: string }> = {
   notice: { hook: 'plugin_onnotice', label: '这条通知' },
   interaction: { hook: 'plugin_oninteraction', label: '这个互动' },
 };
+function dispatchSnapshot(plugins: LoadedPlugin[]): LoadedPlugin[] {
+  return [...plugins].sort((a, b) => (b.manifest.priority ?? 0) - (a.manifest.priority ?? 0));
+}
+
 /** 把一条消息分发给所有插件，遇到第一个「我处理了」就停。 */
 export async function dispatchMessage(plugins: LoadedPlugin[], msg: unknown): Promise<boolean> {
   // 整个分发过程都待在「正在处理这条消息」的作用域里：
   // 插件随后调 sendToGroup* 时，上下文能拿到 msg_id 改走被动回复。
   // 否则主动消息被群主关掉的群里，插件发什么都出不去。
   return runInReplyScope(msg as UnifiedMessage, async () => {
-    for (const p of plugins) {
+    for (const p of dispatchSnapshot(plugins)) {
       if (!pluginAvailable(p) || !p.hooks.plugin_onmessage) continue;
       const onmsg = p.hooks.plugin_onmessage;
       try {
@@ -333,7 +371,7 @@ export async function dispatchEvent(
   plugins: LoadedPlugin[],
   event: { type: string; data: unknown }
 ): Promise<void> {
-  for (const p of plugins) {
+  for (const p of dispatchSnapshot(plugins)) {
     if (!pluginAvailable(p)) continue;
     try {
       const dedicated = DEDICATED_HOOKS[event.type];
@@ -363,10 +401,17 @@ export async function dispatchEvent(
   }
 }
 /** 卸载全部插件。 */
-export async function unloadAll(plugins: LoadedPlugin[]): Promise<void> {
-  // 先同步关掉所有入口，再等待任一实例，防止等待期间新调用进入其它插件。
+export async function unloadAll(plugins: LoadedPlugin[]): Promise<string[]> {
+  // 先同步关掉所有入口，再等待任一实例。
   for (const p of plugins) pausePlugin(p);
-  await Promise.all(plugins.map(p => cleanupPlugin(p)));
+  const failed = await Promise.all(plugins.map(async p => {
+    let result = await cleanupResult(p);
+    if (result === 'failed') result = await cleanupResult(p);
+    if (result === 'cleaned') return undefined;
+    log.error(`${p.id}: 停机时未完成清理`, { result });
+    return p.id;
+  }));
+  return failed.filter(id => id !== undefined);
 }
 
 /** 设置入口同样参加实例暂停、真实在途登记和钩子截止。 */

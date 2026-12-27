@@ -52,6 +52,7 @@ import type {
   Capability,
 } from '../types/index.ts';
 import { log } from '../core/log.ts';
+import { writeJsonAtomic } from '../core/atomic-json.ts';
 
 /** 来源优先级，数字越大越可信。 */
 const SOURCE_RANK: Record<MappingSource, number> = {
@@ -199,6 +200,8 @@ export interface WriteResult {
   reason?: string;
 }
 
+type WriteFailure = { ok: false; reason: string };
+
 /** 显式确认的入参。缺省字段按 manual/高置信度补齐。 */
 export interface ConfirmGroupInput {
   group_id: string;
@@ -230,7 +233,6 @@ export class MappingStore {
    */
   private readOnly = false;
   /** 只读模式的提示是否已经打过，避免刷屏。 */
-  private readOnlyWarned = false;
   /** 待配对候选（仅诊断）。 */
   private pending: Pending[] = [];
   /** 挂着的挑战：nonce → 目标群。 */
@@ -255,7 +257,7 @@ export class MappingStore {
     } catch (e) {
       // 读不出来时绝不能直接从空表接着跑。
       //
-      // 原因：空表一旦被后续任何一次 upsert 触发 flush()，就会把空表写回原路径，
+      // 原因：空表一旦被后续任何一次显式写入，就会把空表写回原路径，
       // 一次读取故障（磁盘抖动、文件正在被别的进程写、手改过格式）就能把
       // 全部群映射永久清空——而映射重建需要两条通道同时抓到同一条消息，
       // 等于这些群从此发不出消息。
@@ -278,7 +280,13 @@ export class MappingStore {
       this.quarantineFile('invalid', `dropped=${dropped.length}`, raw);
       this.table = table;
       // 把清干净的表写回，避免下次启动再踩同一批坏记录。
-      if (!this.readOnly) this.flush();
+      if (!this.readOnly) {
+        try {
+          this.persist();
+        } catch (e) {
+          log.mapping.warn(`保存修复后的映射失败：${(e as Error).message}`);
+        }
+      }
       return table;
     }
 
@@ -435,51 +443,42 @@ export class MappingStore {
     return { table: { version: 1, groups, users }, dropped, repaired };
   }
 
-  /**
-   * 批量操作期间只标记脏，结束时统一写一次盘。
-   *
-   * 为什么需要：一次配对成功可能同时写群映射和用户映射，两个 upsert 各自
-   * 调 flush()，就是两次 writeFileSync + 两次 renameSync。消息是热路径，
-   * 每条都写两次盘没必要——而且两次写盘之间崩了会留下只写了一半的状态。
-   */
-  private batchDepth = 0;
-  private batchDirty = false;
+  /** 最外层批次负责落盘，失败时一并恢复映射和待确认挑战。 */
+  private batchLogs?: Array<() => void>;
 
-  /** 把一组写入合并成一次落盘。嵌套调用安全。 */
-  private batch<T>(fn: () => T): T {
-    this.batchDepth++;
-    try {
-      return fn();
-    } finally {
-      this.batchDepth--;
-      if (this.batchDepth === 0 && this.batchDirty) {
-        this.batchDirty = false;
-        this.flush();
-      }
+  private batch<T>(fn: () => T): T | WriteFailure {
+    if (this.batchLogs) return fn();
+    if (this.readOnly) {
+      const reason = '映射存储处于只读模式';
+      log.mapping.warn(`拒绝写入映射：${reason}`);
+      return { ok: false, reason };
     }
+
+    const before = this.table;
+    const challenges = new Map(this.challenges);
+    this.table = { ...before, groups: { ...before.groups }, users: { ...before.users } };
+    const logs: Array<() => void> = [];
+    this.batchLogs = logs;
+    let result: T;
+    try {
+      result = fn();
+      if (logs.length) this.persist();
+    } catch (e) {
+      this.table = before;
+      this.challenges = challenges;
+      const reason = `保存映射失败：${(e as Error).message}`;
+      log.mapping.warn(reason);
+      return { ok: false, reason };
+    } finally {
+      this.batchLogs = undefined;
+    }
+    for (const report of logs) report();
+    return result;
   }
 
-  private flush(): void {
-    // 批量期间只记账，等最外层结束时一次写清
-    if (this.batchDepth > 0) {
-      this.batchDirty = true;
-      return;
-    }
-    if (this.readOnly) {
-      // 读不到又备份不了的情况：宁可这次运行不持久化，也不覆盖真实数据。
-      // 只提示一次，避免每条消息刷屏。
-      if (!this.readOnlyWarned) {
-        this.readOnlyWarned = true;
-        log.mapping.warn(`只读模式下不写映射文件，本次运行的建议重启后重试`);
-      }
-      return;
-    }
-    const dir = path.dirname(this.file);
-    fs.mkdirSync(dir, { recursive: true });
-    // 先写临时文件再改名，避免写一半崩了把表损坏
-    const tmp = this.file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(this.table, null, 2), 'utf8');
-    fs.renameSync(tmp, this.file);
+  private persist(): void {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    writeJsonAtomic(this.file, this.table);
   }
 
   /** 当前是否因读取故障处于只读模式。 */
@@ -529,12 +528,14 @@ export class MappingStore {
    * 1. 低优先级来源不能覆盖高优先级：手工标注过的群，自动配对改不动它。
    * 2. 同一个 openid 不能同时挂在两个群号上（1:1）。
    *
-   * @returns 是否真的写入了（被拒绝时返回 false）
+   * @returns 是否真的写入并保存了。冲突、只读、写盘失败都是 false，原因见日志。
    */
   upsert(link: GroupLink): boolean {
-    const result = this.writeGroup(link, { force: false });
-    if (!result.ok && result.reason) log.mapping.warn(`拒绝写入群映射：${result.reason}`);
-    return result.ok;
+    return true === this.batch(() => {
+      const result = this.writeGroup(link, { force: false });
+      if (!result.ok && result.reason) log.mapping.warn(`拒绝写入群映射：${result.reason}`);
+      return result.ok;
+    });
   }
 
   /** `upsert` 的实体。force 只给运维显式操作留口子，自动路径永远 false。 */
@@ -561,7 +562,6 @@ export class MappingStore {
         from: holder.source,
         to: link.source,
       });
-      delete this.table.groups[holder.group_id];
     }
 
     // ② 同群号已有映射：低优先级不得覆盖
@@ -584,25 +584,25 @@ export class MappingStore {
       }
     }
 
+    // 两道检查都过了才移除旧群。
+    if (holder && holder.group_id !== groupId) delete this.table.groups[holder.group_id];
     this.table.groups[groupId] = { ...link, updatedAt: Date.now() };
-    this.flush();
-    log.mapping.info(`映射写入 群 ${groupId} ↔ ${openid}`, {
+    this.batchLogs!.push(() => log.mapping.info(`映射写入 群 ${groupId} ↔ ${openid}`, {
       source: link.source,
       capability: link.capability,
-    });
+    }));
     return { ok: true };
   }
 
   /** 记录群能力档位，不改 openid。 */
   setCapability(groupId: string, capability: Capability): boolean {
-    const link = this.table.groups[groupId];
-    if (!link) return false;
-    if (link.capability === capability) return false;
-    link.capability = capability;
-    link.updatedAt = Date.now();
-    this.flush();
-    log.mapping.info(`群 ${groupId} 能力档位 → ${capability}`);
-    return true;
+    return true === this.batch(() => {
+      const link = this.table.groups[groupId];
+      if (!link || link.capability === capability) return false;
+      this.table.groups[groupId] = { ...link, capability, updatedAt: Date.now() };
+      this.batchLogs!.push(() => log.mapping.info(`群 ${groupId} 能力档位 → ${capability}`));
+      return true;
+    });
   }
 
   /**
@@ -628,17 +628,19 @@ export class MappingStore {
     };
     const existing = this.table.groups[link.group_id];
     if (existing) link.createdAt = existing.createdAt;
-    const result = this.writeGroup(link, { force: opts.force === true });
-    if (!result.ok && result.reason) log.mapping.warn(`显式确认被拒绝：${result.reason}`);
-    if (result.ok) {
-      // 这条群映射已经由人拍板，对应的候选没有再留着的意义。
-      for (const [nonce, ch] of this.challenges) {
-        if (ch.groupId !== link.group_id) continue;
-        if (ch.candidate && ch.candidate.group_openid !== link.group_openid) continue;
-        this.challenges.delete(nonce);
+    return this.batch(() => {
+      const result = this.writeGroup(link, { force: opts.force === true });
+      if (!result.ok && result.reason) log.mapping.warn(`显式确认被拒绝：${result.reason}`);
+      if (result.ok) {
+        // 这条群映射已经由人拍板，对应的候选没有再留着的意义。
+        for (const [nonce, ch] of this.challenges) {
+          if (ch.groupId !== link.group_id) continue;
+          if (ch.candidate && ch.candidate.group_openid !== link.group_openid) continue;
+          this.challenges.delete(nonce);
+        }
       }
-    }
-    return result;
+      return result;
+    });
   }
 
   /**
@@ -655,56 +657,57 @@ export class MappingStore {
    *
    * QQ 号与 user_openid 都是 1:1：任一方向已被别人占着时，
    * 只有**更高**来源优先级才允许接管，且接管时必须把旧记录清掉，
-   * 否则 `userByOpenid` 会返回一条过期结果（旧实现就是这样稳定认错人的）。
+   * 否则 `userByOpenid` 会返回一条过期结果。保存失败时返回 false。
    */
   upsertUser(u: { user_id: string; user_openid: string; nickname?: string; source: MappingSource }): boolean {
-    if (!nonEmptyString(u.user_id) || !nonEmptyString(u.user_openid)) {
-      log.mapping.warn(`拒绝写入用户映射：user_id/user_openid 不能为空`);
-      return false;
-    }
-    const rank = SOURCE_RANK[u.source];
-
-    // ① openid 已被别人占用
-    const holder = this.userByOpenid(u.user_openid);
-    if (holder && holder.user_id !== u.user_id) {
-      if (rank <= SOURCE_RANK[holder.source]) {
-        log.mapping.warn(
-          `拒绝写入用户映射：openid ${u.user_openid} 已属于 QQ ${holder.user_id}（${holder.source}）`
-        );
+    return true === this.batch(() => {
+      if (!nonEmptyString(u.user_id) || !nonEmptyString(u.user_openid)) {
+        log.mapping.warn(`拒绝写入用户映射：user_id/user_openid 不能为空`);
         return false;
       }
-    }
+      const rank = SOURCE_RANK[u.source];
 
-    // ② 这个 QQ 已经绑了别的 openid
-    const existing = this.table.users[u.user_id];
-    if (existing) {
-      if (existing.user_openid !== u.user_openid) {
-        if (rank <= SOURCE_RANK[existing.source]) {
+      // ① openid 已被别人占用
+      const holder = this.userByOpenid(u.user_openid);
+      if (holder && holder.user_id !== u.user_id) {
+        if (rank <= SOURCE_RANK[holder.source]) {
           log.mapping.warn(
-            `拒绝写入用户映射：QQ ${u.user_id} 已绑定 ${existing.user_openid}（${existing.source}），本次 ${u.source} 不覆盖`
+            `拒绝写入用户映射：openid ${u.user_openid} 已属于 QQ ${holder.user_id}（${holder.source}）`
           );
           return false;
         }
-        log.mapping.warn(`QQ ${u.user_id} 的 user_openid 变更`, {
-          from: existing.user_openid,
-          to: u.user_openid,
-          source: `${existing.source} → ${u.source}`,
-        });
       }
-    }
 
-    // 两个方向都校验通过后再接管，避免拒绝时误删原持有者。
-    if (holder && holder.user_id !== u.user_id) {
-      log.mapping.warn(`openid ${u.user_openid} 从 QQ ${holder.user_id} 改挂到 QQ ${u.user_id}`, {
-        from: holder.source,
-        to: u.source,
-      });
-      delete this.table.users[holder.user_id];
-    }
-    this.table.users[u.user_id] = { ...u, updatedAt: Date.now() };
-    this.flush();
-    log.mapping.info(`用户映射 ${u.user_id} ↔ ${u.user_openid}`);
-    return true;
+      // ② 这个 QQ 已经绑了别的 openid
+      const existing = this.table.users[u.user_id];
+      if (existing) {
+        if (existing.user_openid !== u.user_openid) {
+          if (rank <= SOURCE_RANK[existing.source]) {
+            log.mapping.warn(
+              `拒绝写入用户映射：QQ ${u.user_id} 已绑定 ${existing.user_openid}（${existing.source}），本次 ${u.source} 不覆盖`
+            );
+            return false;
+          }
+          log.mapping.warn(`QQ ${u.user_id} 的 user_openid 变更`, {
+            from: existing.user_openid,
+            to: u.user_openid,
+            source: `${existing.source} → ${u.source}`,
+          });
+        }
+      }
+
+      // 两个方向都校验通过后再接管，避免拒绝时误删原持有者。
+      if (holder && holder.user_id !== u.user_id) {
+        log.mapping.warn(`openid ${u.user_openid} 从 QQ ${holder.user_id} 改挂到 QQ ${u.user_id}`, {
+          from: holder.source,
+          to: u.source,
+        });
+        delete this.table.users[holder.user_id];
+      }
+      this.table.users[u.user_id] = { ...u, updatedAt: Date.now() };
+      this.batchLogs!.push(() => log.mapping.info(`用户映射 ${u.user_id} ↔ ${u.user_openid}`));
+      return true;
+    });
   }
 
   // ──────────── 挑战 ────────────
@@ -773,10 +776,6 @@ export class MappingStore {
    * 首次绑定请走 `confirmMapping()`。
    */
   feed(msg: UnifiedMessage): GroupLink | undefined {
-    return this.batch(() => this.feedInner(msg));
-  }
-
-  private feedInner(msg: UnifiedMessage): GroupLink | undefined {
     const key = msg.origin === 'onebot' ? msg.groupId : msg.groupOpenid;
     if (!key) return undefined;
 

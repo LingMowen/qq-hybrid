@@ -52,7 +52,8 @@ function crossIdOf(a: string, b: string): boolean {
 export class DualPathDedup {
   private readonly windowMs: number;
   private readonly limit: number;
-  private readonly items = new Map<string, Entry>();
+  private readonly items = new Map<string, Entry[]>();
+  private count = 0;
 
   constructor(opts: { windowMs?: number; limit?: number } = {}) {
     // 默认 1200ms：实测两路延迟 69–197ms，给足余量；
@@ -88,51 +89,55 @@ export class DualPathDedup {
     if (!key) return false;
 
     const now = Date.now();
-    const hit = this.items.get(key);
+    const cutoff = now - this.windowMs;
+    const entries = this.items.get(key) ?? [];
+    while (entries.length && entries[0]!.at < cutoff) {
+      entries.shift();
+      this.count--;
+    }
 
     const senderId = k.senderId as string;
-    const fresh = hit ? now - hit.at <= this.windowMs : false;
-
-    if (hit && fresh && hit.origin !== origin) {
-      // 不同来源且仍在窗口内：同一个人的两套标识，或者同一个 QQ 号补全后的同一个人
-      if (hit.senderId === senderId || crossIdOf(hit.senderId, senderId)) {
-        // 消费掉，避免第三方重复（只有两条通道，理论上不会再有）
-        this.items.delete(key);
-        return true;
-      }
-      // 两个真实 QQ 号各说了一次相同的话：这是两条消息，后者接管这条记录
-      this.items.set(key, { origin, senderId, at: now });
-      return false;
+    let match = entries.findIndex(e => e.origin !== origin && e.senderId === senderId);
+    if (match < 0) match = entries.findIndex(e => e.origin !== origin && crossIdOf(e.senderId, senderId));
+    if (match >= 0) {
+      entries.splice(match, 1);
+      this.count--;
+      if (!entries.length) this.items.delete(key);
+      return true;
     }
 
-    if (hit && hit.origin === origin) {
-      // 同来源：不是跨通道重复，放行，并把时间戳更新成最新一条
-      hit.senderId = senderId;
-      if (fresh) hit.at = now;
-      else this.items.set(key, { origin, senderId, at: now });
-      return false;
-    }
-
-    this.items.set(key, { origin, senderId, at: now });
-    this.trim();
+    entries.push({ origin, senderId, at: now });
+    this.items.set(key, entries);
+    this.count++;
+    this.trim(cutoff);
     return false;
   }
 
-  private trim(): void {
-    if (this.items.size <= this.limit) return;
-    const cutoff = Date.now() - this.windowMs;
-    for (const [k, v] of this.items) {
-      if (v.at < cutoff) this.items.delete(k);
+  private trim(cutoff: number): void {
+    if (this.count <= this.limit) return;
+    let oldestKey: string | undefined;
+    let oldest = Infinity;
+    for (const [key, entries] of this.items) {
+      while (entries.length && entries[0]!.at < cutoff) {
+        entries.shift();
+        this.count--;
+      }
+      if (!entries.length) this.items.delete(key);
+      else if (entries[0]!.at < oldest) {
+        oldestKey = key;
+        oldest = entries[0]!.at;
+      }
     }
-    // 仍然超限就从最旧的开始丢
-    while (this.items.size > this.limit) {
-      const first = this.items.keys().next();
-      if (first.done) break;
-      this.items.delete(first.value);
+    // 每次最多新增一条，清理过期后仍超限就淘汰最旧的一条。
+    if (this.count > this.limit && oldestKey !== undefined) {
+      const entries = this.items.get(oldestKey)!;
+      entries.shift();
+      this.count--;
+      if (!entries.length) this.items.delete(oldestKey);
     }
   }
 
   stat(): { count: number } {
-    return { count: this.items.size };
+    return { count: this.count };
   }
 }

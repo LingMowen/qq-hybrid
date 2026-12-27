@@ -20,6 +20,7 @@ import type {
   UnifiedInteraction,
 } from '../types/index.ts';
 import { log } from './log.ts';
+import { writeJsonAtomic } from './atomic-json.ts';
 import { TokenManager } from './token.ts';
 import { MappingStore, type ConfirmGroupInput } from '../route/mapping.ts';
 import { GroupAccess, guardGroupActions } from '../route/group-access.ts';
@@ -35,6 +36,7 @@ import path from 'node:path';
 import {
   createContext,
   type PluginContext,
+  type PluginConfigItem,
   type PluginRegistry,
   type SetPluginConfigResult,
 } from '../plugin/context.ts';
@@ -49,12 +51,37 @@ import {
   unloadAll,
   pausePlugin,
   pluginAvailable,
+  pluginHookBlocksReload,
   runPluginHook,
   waitBounded,
   readPluginSettings,
   runPluginCommand,
   type LoadedPlugin,
 } from '../plugin/loader.ts';
+
+function configItemError(item: PluginConfigItem, value: unknown): string | undefined {
+  if (value === null) return;
+  switch (item.type) {
+    case 'boolean':
+    case 'string':
+      if (typeof value !== item.type) return `类型必须为 ${item.type}`;
+      return;
+    case 'number':
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '必须是有限数字';
+      if (item.min !== undefined && value < item.min) return `不能小于 ${item.min}`;
+      if (item.max !== undefined && value > item.max) return `不能大于 ${item.max}`;
+      return;
+    case 'select':
+    case 'multi-select': {
+      if (item.type === 'multi-select' && !Array.isArray(value)) return '多选值必须为数组';
+      const values = item.type === 'select' ? [value] : value as unknown[];
+      if (values.some(v => (typeof v !== 'string' && (typeof v !== 'number' || !Number.isFinite(v)))
+        || (item.options && !item.options.some(option => option.value === v)))) {
+        return '含有无效选项';
+      }
+    }
+  }
+}
 
 export class HybridCore {
   readonly tokens: TokenManager;
@@ -95,7 +122,7 @@ export class HybridCore {
   private stopping?: Promise<void>;
   private stopRequested = false;
   private lifecycleGeneration = 0;
-  /** 已加载的插件，按加载顺序分发给消息。 */
+  /** 已加载的插件，分发按优先级，同级沿用加载顺序。 */
   private plugins: LoadedPlugin[] = [];
 
   /**
@@ -119,6 +146,7 @@ export class HybridCore {
    */
   private pluginUserConfig: Record<string, unknown> = {};
   private pluginOverrides: Record<string, Record<string, unknown>> = {};
+  private pluginConfigWrites = new Map<string, Promise<SetPluginConfigResult>>();
 
   /** config.json 的绝对路径。改配置要写回这里，否则重启就丢。 */
   private readonly configPath = path.resolve('config.json');
@@ -271,6 +299,8 @@ export class HybridCore {
       (this.cfg.plugin?.config ?? {}) as Record<string, unknown>
     );
 
+    this.pluginUserConfig = userConfig;
+
     // 停用名单只从 config.json 来，不合并 data/ 下的覆盖：它描述的是
     // 「这台机器上哪些插件不干活」，跟着仓库走的配置文件才是它的家。
     this.pluginDisabled = [...((this.cfg.plugin?.disabled as string[] | undefined) ?? [])];
@@ -370,7 +400,6 @@ export class HybridCore {
       `插件加载完成，共 ${this.plugins.length} 个（启用 ${onCount}、停用 ${offIds.length}${offIds.length ? `：${offIds.join('、')}` : ''}）`
     );
 
-    this.pluginUserConfig = userConfig;
     if (!current()) return;
     this.startHotReload(dir, makeCtx, userConfig);
     this.startScheduler();
@@ -479,70 +508,60 @@ export class HybridCore {
     return merged;
   }
 
-  /**
-   * 改某个插件的配置并让它立刻生效。
-   *
-   * 三件事按顺序做，任何一步失败都如实返回，不做「部分成功也报 ok」：
-   *   ① 写 data/plugin-settings/<id>.json（只放这个插件被改过的键）
-   *   ② 同步内存里那份 `pluginUserConfig[id]`——热重载读的是内存，不是磁盘
-   *   ③ 只重载这一个插件
-   *
-   * **不写 config.json**：那份是随仓库走的绿色设置，被点按钮改过之后就再也
-   * 分不清「我配的」和「点出来的」了。
-   *
-   * patch 里值为 `null` 表示删掉这一项（交回绿色设置 / plugin.json 的默认值）。
-   */
-  private async applyPluginConfig(
-    id: string,
-    patch: Record<string, unknown>
-  ): Promise<SetPluginConfigResult> {
-    const target = this.plugins.find((p) => p.id === id);
-    if (!target) return { ok: false, error: `没有这个插件：${id}` };
-
-    // undefined 不算指令（免得把「没传」当成「设成 undefined」写进盘）
-    const clean: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(patch)) {
-      if (v !== undefined) clean[k] = v;
-    }
-    if (Object.keys(clean).length === 0) return { ok: true, reloaded: false };
-
-    const mem = { ...(this.pluginOverrides?.[id] ?? {}) };
-    for (const [k, v] of Object.entries(clean)) {
-      if (v === null) delete mem[k];
-      else mem[k] = v;
-    }
-
-    try {
-      fs.mkdirSync(this.pluginSettingsDir, { recursive: true });
-      const file = path.join(this.pluginSettingsDir, `${id}.json`);
-      if (Object.keys(mem).length === 0) {
-        // 改回默认就该把文件删掉：留一份 `{}` 会让人以为这里定过什么
-        if (fs.existsSync(file)) fs.unlinkSync(file);
-      } else {
-        fs.writeFileSync(file, JSON.stringify(mem, null, 2) + '\n', 'utf8');
-      }
-    } catch (e) {
-      return { ok: false, error: `写设置文件失败：${(e as Error).message}` };
-    }
-
-    this.pluginOverrides ??= {};
-    this.pluginOverrides[id] = mem;
-    this.pluginUserConfig[id] = {
-      ...((this.cfg.plugin?.config?.[id] ?? {}) as Record<string, unknown>), ...mem,
+  /** 同一插件的设置按提交顺序处理，钩子内的调用先检查是否会互等。 */
+  private async applyPluginConfig(id: string, patch: Record<string, unknown>): Promise<SetPluginConfigResult> {
+    const notSaved = (reason: string) => ({ ok: false, reloaded: false, error: `配置未保存：${reason}` });
+    const generation = this.lifecycleGeneration;
+    const find = () => this.plugins.find(p => p.id === id);
+    const canReload = () => {
+      const target = find();
+      return target !== undefined && !pluginHookBlocksReload(target);
     };
+    if (this.hotReload && find() && !canReload()) return notSaved('当前插件钩子不能等待此重载');
 
-    if (!this.hotReload) return { ok: true, reloaded: false };
+    const writes = this.pluginConfigWrites ??= new Map();
+    const task = (writes.get(id) ?? Promise.resolve()).then(async () => {
+      if (this.stopRequested || generation !== this.lifecycleGeneration) return notSaved('当前插件运行代已停止');
+      const target = find();
+      if (!target) return notSaved(`没有这个插件：${id}`);
 
-    try {
-      const result = await this.hotReload.reloadOne(id);
-      if (result.status === 'applied') return {ok: true, reloaded: true};
-      return {ok: false, reloaded: false, error: `配置已保存，但未应用：${result.error ?? result.status}`};
-    } catch (e) {
-      return {
-        ok: false,
-        reloaded: false,
-        error: `配置已保存，但重载失败：${(e as Error).message}`,
+      const entries = Object.entries(patch).filter(([, value]) => value !== undefined);
+      if (!entries.length) return { ok: true, reloaded: false };
+
+      const schema = target.hooks.plugin_config_schema;
+      const overrides = { ...this.pluginOverrides?.[id] };
+      for (const [key, value] of entries) {
+        const item = Array.isArray(schema) ? schema.find(item => item.key === key) : undefined;
+        const error = item && configItemError(item, value);
+        if (error) return notSaved(`${key} ${error}`);
+        if (value === null) delete overrides[key];
+        else overrides[key] = value;
+      }
+      const config = { ...(this.cfg.plugin?.config?.[id] as Record<string, unknown> | undefined), ...overrides };
+      const commit = () => {
+        const file = path.join(this.pluginSettingsDir, `${id}.json`);
+        if (Object.keys(overrides).length) {
+          fs.mkdirSync(this.pluginSettingsDir, { recursive: true });
+          writeJsonAtomic(file, overrides);
+        } else if (fs.existsSync(file)) {
+          fs.unlinkSync(file);
+        }
+        (this.pluginOverrides ??= {})[id] = overrides;
+        this.pluginUserConfig[id] = config;
       };
+      if (!this.hotReload) {
+        commit();
+        return { ok: true, reloaded: false };
+      }
+      const result = await this.hotReload.reloadOne(id, { config, commit, canReload });
+      if (result.status !== 'applied') return notSaved(result.error ?? result.status);
+      return { ok: true, reloaded: true };
+    }).catch(e => notSaved((e as Error).message));
+    writes.set(id, task);
+    try {
+      return await task;
+    } finally {
+      if (writes.get(id) === task) writes.delete(id);
     }
   }
   /**
@@ -574,7 +593,7 @@ export class HybridCore {
       const plugin = (cfg.plugin ?? {}) as Record<string, unknown>;
       plugin.disabled = this.pluginDisabled;
       cfg.plugin = plugin;
-      fs.writeFileSync(this.configPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+      writeJsonAtomic(this.configPath, cfg);
     } catch (e) {
       // 写不进去就当没改过：内存里也不该留下一个重启后就消失的状态
       p.enabled = before;
@@ -959,14 +978,15 @@ export class HybridCore {
     const task = (async () => {
       // start 的插件加载本身有截止时间；协议连接也只作有界等待。
       if (this.starting) await waitBounded(this.starting.catch(() => {}));
-      await this.shutdown();
+      const failed = await this.shutdown();
+      if (failed.length) throw new Error(`插件清理未完成：${failed.join('、')}`);
     })();
     this.stopping = task;
     void task.then(() => { if (this.stopping === task) this.stopping = undefined; }, () => { if (this.stopping === task) this.stopping = undefined; });
     return task;
   }
 
-  private async shutdown(): Promise<void> {
+  private async shutdown(): Promise<string[]> {
     this.scheduler?.stop();
     const reloader = this.hotReload;
     reloader?.stop();
@@ -974,11 +994,12 @@ export class HybridCore {
     for (const p of this.plugins ?? []) pausePlugin(p);
     await Promise.all([this.scheduler?.drain?.(), reloader?.drain?.()]);
     // 通道保留到插件收尾完成或等待截止；迟到代码仍保持隔离。
-    await unloadAll(this.plugins ?? []);
+    const failed = await unloadAll(this.plugins ?? []);
     if (this.plugins) this.plugins.length = 0;
     log.core.info('关闭双路接收');
     this.onebot.close();
     this.official.close();
     this.started = false;
+    return failed;
   }
 }
